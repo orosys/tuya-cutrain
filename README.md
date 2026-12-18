@@ -4,7 +4,9 @@
 원래 펌웨어는 읽기 보호되어 있어 덤프할 수 없었고, 기판을 실측/역공학해 핀과 동작을 밝혀낸 뒤 새 펌웨어를 만들었습니다.
 Zigbee 모듈(TYZS3)은 그대로 두고, 모듈과는 **투야 MCU 시리얼 프로토콜**로 통신하므로 Zigbee2MQTT / Home Assistant에서 일반 커튼처럼 동작합니다.
 
-![기판 윗면](docs/images/board-top.png)
+| [DS82 모델명과 제품 라벨](docs/hardware.md) | STM8 제어 기판 |
+|:---:|:---:|
+| <img src="docs/images/ds82-label.png" alt="DS82 모터 레일 결합부와 라벨" width="260"> | <img src="docs/images/board-top.png" alt="STM8과 TYZS3가 장착된 제어 기판" width="560"> |
 
 ## v12.1에서 바뀐 점
 
