@@ -1,0 +1,12 @@
+[slow off] open:   final {'position': 100, 'running': False, 'state': 'OPEN'}
+IDLE   why=SOFT_END    pos=343 target=343 travel=346 pct=100	 run=2601ms edges=343 adc_max=4 coast_est=7 moves=6
+[slow off] 50:   final {'position': 50, 'running': False, 'state': 'OPEN'}
+IDLE   why=ARRIVED     pos=172 target=173 travel=346 pct=50	 run=1397ms edges=171 adc_max=3 coast_est=7 moves=7
+[slow off] 30:   final {'position': 30, 'running': False, 'state': 'OPEN'}
+IDLE   why=ARRIVED     pos=103 target=104 travel=346 pct=30	 run=542ms edges=69 adc_max=5 coast_est=7 moves=8
+[slow off] close:   final {'position': 0, 'running': False, 'state': 'CLOSE'}
+IDLE   why=SOFT_END    pos=4 target=3 travel=346 pct=0	 run=749ms edges=101 adc_max=5 coast_est=7 moves=9
+[slow on] 50:   final {'position': 50, 'running': False, 'state': 'OPEN'}
+IDLE   why=SOFT_END    pos=173 target=173 travel=346 pct=50	 run=1665ms edges=169 adc_max=7 coast_est=7 moves=10
+[slow on] close:   final {'position': 0, 'running': False, 'state': 'CLOSE'}
+IDLE   why=SOFT_END    pos=4 target=3 travel=346 pct=0	 run=1641ms edges=169 adc_max=4 coast_est=7 moves=11

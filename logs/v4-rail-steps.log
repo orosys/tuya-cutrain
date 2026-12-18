@@ -1,0 +1,16 @@
+11:   final {'position': 11, 'running': False, 'state': 'OPEN'}
+IDLE   why=ARRIVED     pos=38 target=38 travel=346 pct=11	 run=447ms edges=29 adc_max=3 coast_est=8 moves=1
+14:   final {'position': 14, 'running': False, 'state': 'OPEN'}
+IDLE   why=SOFT_END    pos=48 target=48 travel=346 pct=14	 run=143ms edges=10 adc_max=2 coast_est=8 moves=2
+16:   final {'position': 16, 'running': False, 'state': 'OPEN'}
+IDLE   why=SOFT_END    pos=55 target=55 travel=346 pct=16	 run=112ms edges=7 adc_max=5 coast_est=8 moves=3
+13:   final {'position': 13, 'running': False, 'state': 'OPEN'}
+IDLE   why=SOFT_END    pos=45 target=45 travel=346 pct=13	 run=499ms edges=10 adc_max=0 coast_est=8 moves=4
+50:   final {'position': 50, 'running': False, 'state': 'OPEN'}
+IDLE   why=ARRIVED     pos=174 target=173 travel=346 pct=50	 run=1137ms edges=129 adc_max=4 coast_est=8 moves=5
+52:   final {'position': 52, 'running': False, 'state': 'OPEN'}
+IDLE   why=SOFT_END    pos=180 target=180 travel=346 pct=52	 run=92ms edges=6 adc_max=7 coast_est=8 moves=6
+49:   final {'position': 49, 'running': False, 'state': 'OPEN'}
+IDLE   why=SOFT_END    pos=170 target=170 travel=346 pct=49	 run=641ms edges=12 adc_max=0 coast_est=8 moves=7
+close:   final {'position': 0, 'running': False, 'state': 'CLOSE'}
+IDLE   why=SOFT_END    pos=4 target=3 travel=346 pct=0	 run=1471ms edges=166 adc_max=6 coast_est=8 moves=8

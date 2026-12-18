@@ -1,0 +1,28 @@
+start {'state': 'IDLE', 'why': 'END_CLOSE', 'pos': '3', 'pct': '0', 'travel': '346', 'adc_max': '30', 'run': '2643ms', 'moves': '3', 'err': '2', 'bad': '0', 'drop': '0', 'fault': False, 'gen': '183', 'eerr': '0', 'blocked': False}
+cycle0 OPEN            why=SOFT_END  pos=342  pct=100  adc_max=4   run=2856ms | z2m pos=100 state=OPEN running=False
+cycle0 CLOSE           why=SOFT_END  pos=4    pct=0    adc_max=4   run=2807ms | z2m pos=0 state=CLOSE running=False
+cycle1 OPEN            why=SOFT_END  pos=342  pct=100  adc_max=4   run=2853ms | z2m pos=100 state=OPEN running=False
+cycle1 CLOSE           why=SOFT_END  pos=4    pct=0    adc_max=4   run=2776ms | z2m pos=0 state=CLOSE running=False
+cycle2 OPEN            why=SOFT_END  pos=342  pct=100  adc_max=4   run=2847ms | z2m pos=100 state=OPEN running=False
+cycle2 CLOSE           why=SOFT_END  pos=4    pct=0    adc_max=4   run=2789ms | z2m pos=0 state=CLOSE running=False
+cycle3 OPEN            why=SOFT_END  pos=342  pct=100  adc_max=4   run=2843ms | z2m pos=100 state=OPEN running=False
+cycle3 CLOSE           why=SOFT_END  pos=4    pct=0    adc_max=5   run=2780ms | z2m pos=0 state=CLOSE running=False
+cycle4 OPEN            why=SOFT_END  pos=342  pct=100  adc_max=4   run=2846ms | z2m pos=100 state=OPEN running=False
+cycle4 CLOSE           why=SOFT_END  pos=4    pct=0    adc_max=5   run=2787ms | z2m pos=0 state=CLOSE running=False
+cycle5 OPEN            why=SOFT_END  pos=342  pct=100  adc_max=4   run=2833ms | z2m pos=100 state=OPEN running=False
+cycle5 CLOSE           why=SOFT_END  pos=4    pct=0    adc_max=4   run=2813ms | z2m pos=0 state=CLOSE running=False
+goto 46                why=ARRIVED   pos=159  pct=46   adc_max=10  run=1327ms | z2m pos=46 state=OPEN running=False
+goto 24                why=ARRIVED   pos=83   pct=24   adc_max=4   run=769ms  | z2m pos=24 state=OPEN running=False
+goto 55                why=ARRIVED   pos=190  pct=55   adc_max=4   run=1000ms | z2m pos=55 state=OPEN running=False
+goto 88                why=ARRIVED   pos=304  pct=88   adc_max=7   run=859ms  | z2m pos=88 state=OPEN running=False
+goto 11                why=ARRIVED   pos=38   pct=11   adc_max=4   run=2051ms | z2m pos=11 state=OPEN running=False
+goto 14                why=SOFT_END  pos=49   pct=14   adc_max=3   run=457ms  | z2m pos=14 state=OPEN running=False
+goto 73                why=ARRIVED   pos=254  pct=73   adc_max=6   run=1490ms | z2m pos=73 state=OPEN running=False
+goto 17                why=ARRIVED   pos=62   pct=18   adc_max=5   run=1563ms | z2m pos=18 state=OPEN running=False
+stop mid               why=USER      pos=166  pct=48   adc_max=4   run=1368ms | z2m pos=48 state=OPEN running=False
+reverse                why=SOFT_END  pos=4    pct=0    adc_max=4   run=2605ms | z2m pos=0 state=CLOSE running=False
+3x goto 50             why=ARRIVED   pos=174  pct=50   adc_max=4   run=1429ms | z2m pos=50 state=OPEN running=False
+close x2 at closed     why=SOFT_END  pos=4    pct=0    adc_max=4   run=1622ms | z2m pos=0 state=CLOSE running=False
+end {'state': 'IDLE', 'why': 'SOFT_END', 'pos': '4', 'pct': '0', 'travel': '346', 'adc_max': '4', 'run': '1622ms', 'moves': '29', 'err': '2', 'bad': '0', 'drop': '0', 'fault': False, 'gen': '209', 'eerr': '0', 'blocked': False}
+EEPROM writes this run: 26
+RESULT: ALL PASS

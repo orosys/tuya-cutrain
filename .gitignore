@@ -1,0 +1,14 @@
+firmware/build/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Local build, device backups and local configuration
+/test_host
+.env
+.env.*
+*.bin
+*.ihx
+*.pem
+*.key
+*.bundle

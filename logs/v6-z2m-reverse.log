@@ -1,0 +1,8 @@
+start                      fw: why=-         pos=4    pct=0    open=CCW | physical=  1% | z2m: position=0 state=CLOSE reverse=False
+reverse_direction=true     fw: why=-         pos=342  pct=100  open=CW  | physical=  1% | z2m: position=100 state=OPEN reverse=True
+reversed: CLOSE            fw: why=SOFT_END  pos=3    pct=0    open=CW  | physical= 99% | z2m: position=0 state=CLOSE reverse=True
+reversed: position 30      fw: why=SOFT_END  pos=103  pct=30   open=CW  | physical= 70% | z2m: position=30 state=OPEN reverse=True
+reversed: OPEN             fw: why=SOFT_END  pos=342  pct=100  open=CW  | physical=  1% | z2m: position=100 state=OPEN reverse=True
+reverse_direction=false    fw: why=SOFT_END  pos=4    pct=0    open=CCW | physical=  1% | z2m: position=0 state=CLOSE reverse=False
+normal: position 50        fw: why=SOFT_END  pos=173  pct=50   open=CCW | physical= 50% | z2m: position=50 state=OPEN reverse=False
+normal: CLOSE              fw: why=SOFT_END  pos=4    pct=0    open=CCW | physical=  1% | z2m: position=0 state=CLOSE reverse=False
