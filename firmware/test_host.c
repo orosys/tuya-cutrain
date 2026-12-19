@@ -19,6 +19,7 @@ static uint8_t rxq[512]; static int rxq_h, rxq_t;
 static uint8_t txcap[4096]; static int txn;
 static int frames_06, frames_01, frames_04, frames_02, frames_03;
 static int last_dp3 = -1, last_dp2 = -1, last_dp5 = -1;
+static int ack_back = -1, report_back = -1, full_report_len;
 
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
@@ -41,8 +42,15 @@ static void parse_tx(void)
         if (cmd == 5 || cmd == 6) {
             if (cmd == 6) frames_06++;
             for (int k = 0; k + 4 <= len;) {
-                int id = d[k], l = (d[k + 2] << 8) | d[k + 3], v = d[k + 3 + l];
+                int id = d[k], l = (d[k + 2] << 8) | d[k + 3];
+                if (!l || k+4+l>len) { CHECK(0,"bad DP length"); break; }
+                int v = d[k + 3 + l];
                 if (id == 3) last_dp3 = v; if (id == 2) last_dp2 = v; if (id == 5) last_dp5 = v;
+                if (id == 106) {
+                    CHECK(d[k+1]==2 && l==4 && !(d[k+4]|d[k+5]|d[k+6]) && v<=200 && !(v&7), "DP106 encoding");
+                    if (cmd==5) ack_back=v;
+                    else { report_back=v; full_report_len=len; }
+                }
                 k += 4 + l;
             }
         }
@@ -147,11 +155,12 @@ static void boot(void)
     start_duty = ramp_base = 30; led_t = led_flash = pair_t = 0;
     rxq_h = rxq_t = txn = 0;
     init();
-    CHECK(s.cfg_back_ms == 8, "default clutch kick 8 counts (8 ms each max)");
+    CHECK(s.cfg_back_ms <= BACK_MAX && s.version == 7, "clutch range and status ABI");
     if (!sim_kick) s.cfg_back_ms = 0;   /* the simulated drive has no clutch play: kick tested in v8 only */
 }
 
 static void test_manual_recovery(void);
+static void test_release_config(void);
 
 int main(void)
 {
@@ -687,10 +696,10 @@ int main(void)
     /* Include the shipped clutch setting, both directions, and commands
      * received before, during and after release. Check the gate as well as
      * the position: a correct-looking position alone can mask live PWM. */
-    s.cfg_back_ms = 8;
+    s.cfg_back_ms = BACK_DEFAULT;
     { int cases = 0;
       for (int stop = 0; stop < 2; ++stop)
-      for (int offset = 0; offset <= 180; ++offset)
+      for (int offset = 0; offset <= 320; ++offset)
       for (int side = 0; side < 2; ++side) {
           uint8_t dir = side ? 2 : 0;
           dp1(dir); run(50);
@@ -719,6 +728,7 @@ int main(void)
 
     printf("bad hall=%u tx_drop=%u rx_err=%u frames06=%d\n", s.bad, s.tx_drop, s.rx_err, frames_06);
     test_manual_recovery();
+    test_release_config();
     printf(fails ? "RESULT: %d FAILURES\n" : "RESULT: ALL PASS\n", fails);
     return fails != 0;
 }
@@ -726,18 +736,19 @@ int main(void)
 /* v12.2. Start each test with the measured 346-count span. Motor coordinates
  * are raw CW-positive. The clutch only moves the shaft during release: move
  * both simulated hard stops by that free rotation before moving the carrier. */
-static void short_rail(int flipped)
+static void mock_rail(int span, int flipped)
 {
     memset((void *)regs, 0, sizeof regs);
     sim_invert = sim_bad = sim_stuck = boot_keys = 0;
     sim_load = -1; model_clutch = sim_kick = boot_opt = 1; boot_rst = 8; shaft_free = 0;
     block_lo = 1e9; block_hi = -1e9;
-    rail_lo = 0; rail_hi = 346; mpos = 173.5;
+    rail_lo = 0; rail_hi = span; mpos = span/2 + 0.5;
     boot();
     s.flags = F_CAL | F_POSVALID | (flipped ? F_OPENDIR : 0);
-    s.travel = 346; s.pos = 173;
+    s.travel = span; s.pos = flipped ? span/2 : span-span/2;
     run(2100);
 }
+static void short_rail(int flipped) { mock_rail(346,flipped); }
 
 static int wait_phase(int phase, int ms)
 {
@@ -778,7 +789,7 @@ static void test_manual_recovery(void)
     for (int delay = 0; delay <= 480; delay += 10) {
         if (mode == 2 && delay > 380) continue;
         int hand_at = delay + (mode == 2 ? 15 : 0);
-        int overlap = hand_at >= 80 && hand_at < 200;
+        int overlap = hand_at >= RELAY_SETTLE_MS && hand_at < RELAY_SETTLE_MS + BACK_DEFAULT*8 + BACK_TAIL_MS;
         short_rail(flipped);
         dp1(open ? 0 : 2);
         if (!wait_phase(ST_BACK, 6000)) {
@@ -820,6 +831,7 @@ static void test_manual_recovery(void)
               "false obstruction delay=%d mode=%d why=%u", delay, mode, s.why);
         cases++;
     }
+    CHECK(!contacts, "unexpected end contacts after overlapping hand movement: %d",contacts);
     printf("manual travel during clutch release: %d cases, both directions and polarities\n", cases);
     printf("36-count stroke max error: outside kick=%d during kick/tail=%d, end contacts in sweep=%d\n",
            max_clear_error, max_overlap_error, contacts);
@@ -984,4 +996,128 @@ static void test_manual_recovery(void)
     CHECK(s.speed==255 && !s.moves,"ignore oversized DP values");
     dp105(140); run(100); CHECK(s.speed==140,"valid speed after malformed DP");
     printf("span boundary, EEPROM compatibility and error lock, long rail and numeric DP checks passed\n");
+}
+
+static void set_release(int ms, int expected)
+{
+    uint8_t d[] = {106,2,0,4,0,0,(uint8_t)(ms >> 8),(uint8_t)ms};
+    ack_back=-1;
+    module_send(4,d,sizeof d);
+    run(90);
+    CHECK(ack_back==expected && s.cfg_back_ms*8==expected, "set %d, ack %d expected %d",ms,ack_back,expected);
+}
+
+static void test_release_config(void)
+{
+    printf("--- v12.3.1 adjustable clutch release ---\n");
+    short_rail(1);
+    CHECK(s.cfg_back_ms==25 && !s.moves, "unconfigured default 200 ms");
+    uint8_t saved[128];
+    memcpy(saved,(const void *)regs,sizeof saved);
+    for (int ms=0;ms<=200;ms+=8) {
+        set_release(ms,ms);
+        int n=ms/8;
+        CHECK(EE[EE_BACK]==(((n<16?15:12)^(n&15))*16+(n&15)) && !s.ee_err, "release EEPROM %d",ms);
+        for (int i=0;i<128;i++) if (i!=EE_BACK) CHECK(regs[i]==saved[i],"EEPROM changed at %d",i);
+        boot();
+        report_back=full_report_len=-1;
+        module_send(0x28,0,0); run(300);
+        CHECK(report_back==ms && full_report_len==34 && s.cfg_back_ms==ms/8 && !s.moves && !s.duty &&
+              s.travel==346 && s.pos==173 && (s.flags & F_OPENDIR) && !s.tx_drop, "reboot/report %d",ms);
+    }
+    for (int b=0;b<256;b++) {
+        EE[EE_BACK]=(uint8_t)b; boot();
+        int v=b&15, bank=(b>>4)^v;
+        int expected=bank==15 ? v : bank==12 && v<10 ? 16+v : 25;
+        CHECK(s.cfg_back_ms==expected, "decode byte %d",b);
+    }
+    set_release(72,72);
+    for (int v=0;v<=256;v++) if (v>200 || (v&7)) set_release(v,72);
+    uint8_t malformed[] = {106,4,0,1,8,106,2,0,1,16,106,2,0,4,1,0,0,24,106,2,0,4,0,2,0,32};
+    module_send(4,malformed,sizeof malformed); run(100);
+    CHECK(!s.moves && !s.duty && s.cfg_back_ms==9 && EE[EE_BACK]==pack_back(9), "malformed release DP");
+    boot_rst=1; boot(); set_release(88,72);
+    CHECK(s.init_stage==IN_WAIT && !s.moves,"setting interrupted boot");
+    blocked_fixture(0,1); set_release(0,200);
+    CHECK(s.blocked && !s.duty,"setting cleared obstacle lock");
+    printf("DP106: 26 settings, ACK, full report, reboot, 256 EEPROM bytes, malformed values and busy states passed\n");
+
+    int cases=0;
+    for (int span=346;span<=531;span+=185)
+    for (int flip=0;flip<=1;flip++)
+    for (int open=0;open<=1;open++)
+    for (int ms=0;ms<=200;ms+=8) {
+        mock_rail(span,flip);
+        set_release(ms,ms);
+        CHECK(!s.moves && !s.duty && !pend, "setting moved motor");
+        int dir=open?0:2;
+        dp1(dir); run(350); set_release(ms==88?8:88,ms);
+        if (!wait_phase(ST_COAST,7500)) return;
+        run(150);
+        dp1(dir); dp2(open?100:0);
+        int active=0, pulses=0, prior=0, cutoff_edges=0;
+        for (int t=0;t<1100;t++) {
+            step();
+            int gate=(TIM2_CCER1 & 1u)!=0;
+            if (gate) {
+                CHECK(s.state==ST_BACK && s.duty==100 && REL_NOW!=relay_for(open), "wrong output");
+                active++;
+                if (!prior) pulses++;
+            }
+            if (!gate && prior) cutoff_edges=s.edges;
+            prior=gate;
+        }
+        CHECK(s.state==ST_IDLE && !s.duty && s.moves==1 && pulses==(ms!=0) && active<=ms &&
+              (active==ms || cutoff_edges==ms/8) &&
+              !s.blocked && !s.fault && s.pct==(open?100:0),
+              "span=%d flip=%d dir=%d ms=%d gate=%d pulses=%d moves=%u",span,flip,dir,ms,active,pulses,s.moves);
+        cases++;
+    }
+    printf("DP106 timing, duplicate DP1 + DP2 after 150 ms, both polarities/ends on 346/531: %d cases\n",cases);
+    for (int mode=0;mode<8;mode++) {
+        short_rail(0);
+        dp2(75);
+        if (!wait_phase(ST_COAST,6000)) return;
+        if (mode==0) { dp1(1); run(750); CHECK(!s.duty && s.state==ST_IDLE && s.why==WHY_USER,"coast STOP"); continue; }
+        if (mode==1) { dp1(2); run(700); CHECK(s.state==ST_RUN && !moving_open(),"opposite command lost"); continue; }
+        dp2(75);
+        if (!wait_phase(ST_BACK,1000)) return;
+        run(85);
+        CHECK(s.duty && s.moves==1,"same mid-position should still release");
+        if (mode==2) {
+            set_release(96,200); CHECK(s.duty && !EE[EE_BACK],"no change during pulse");
+            run(110); CHECK(!s.duty,"output off at 200 ms");
+        } else if (mode==3) {
+            dp1(1); run(14); CHECK(!s.duty && s.why==WHY_USER,"release STOP");
+        } else if (mode==4) {
+            dp1(2); run(15); CHECK(pend,"missing queued move");
+            sim_load=80; step(); sim_load=-1; run(800);
+            CHECK(!s.duty && !pend && s.fault==WHY_OVERCURRENT && s.moves==1,"overcurrent during release");
+            set_release(96,200);
+        } else if (mode==5 || mode==7) {
+            /* Feed an exact edge train instead of adding a second source
+             * to the moving virtual motor. A short interval must cut early. */
+            int count=mode==5 ? 25 : 2, period=mode==5 ? 6 : 4;
+            CHECK(!s.edges,"fixture before first edge");
+            for (int i=1;i<=count*period;i++) {
+                CHECK(s.duty==100,"premature cutoff at %d",i);
+                if (!(i%period)) { q_edges++; q_delta++; }
+                TIM4_SR=1; loop_once();
+            }
+            CHECK(!s.duty && s.edges==count && state_t<280,"Hall cutoff count=%u",s.edges);
+        } else {
+            dp1(2); dp2(75); run(1000);
+            CHECK(!s.duty && !pend && s.moves==1,"last target wins during release");
+        }
+    }
+    printf("release overrides: STOP, opposite/same target, busy write, overcurrent, Hall cutoff, queue passed\n");
+    /* Compare the compact STM8 arithmetic with a wide host reference. */
+    for (uint32_t n=0;n<=65535;n++) {
+        uint8_t factor=n%101;
+        uint16_t d=(uint16_t)(1u + n*401u % 65535u);
+        CHECK(scale(n,factor,100,50)==(n*factor+50)/100 &&
+              scale(n/2,100,d,d/2)==(uint16_t)(((n/2)*100+d/2)/d) &&
+              scale(n,factor,d,0)==(uint16_t)(n*factor/d),"scale n=%lu",(unsigned long)n);
+    }
+    printf("fixed-point arithmetic: 196608 comparisons with 32-bit reference passed\n");
 }

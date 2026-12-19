@@ -1,7 +1,7 @@
 /* SWIM live control for curtain.c (no reset).
  * ctl2 status | watch [sec] | open | close | stop | goto <pct> | jog <0|1> <ms>
  *      | setcal <travel> <pos> | forget | flip | pair | report | clear | mark | teach
- *      | set <seek|stall|start|oc|ramp|end_pct|slow_pct|slow_duty|load|hand|opts|speed|back|back_duty> <value> */
+ *      | set <seek|stall|start|oc|ramp|end_pct|slow_pct|slow_duty|load|hand|opts|speed|back> <value> */
 #include "link.h"
 #include <stddef.h>
 #include "status.h"
@@ -108,10 +108,18 @@ int main(int argc,char **argv){
         struct{const char*n;int off,sz;}f[]={{"seek",offsetof(Status,cfg_seek_ms),2},{"stall",offsetof(Status,cfg_stall_ms),2},
           {"start",offsetof(Status,cfg_start_ms),2},{"oc",offsetof(Status,cfg_oc),2},{"ramp",offsetof(Status,cfg_ramp_ms),2},
           {"end_pct",offsetof(Status,cfg_end_pct),1},{"slow_pct",offsetof(Status,cfg_slow_pct),1},{"slow_duty",offsetof(Status,cfg_slow_duty),1},
-          {"load",offsetof(Status,cfg_load),2},{"back",offsetof(Status,cfg_back_ms),1},{"back_duty",offsetof(Status,cfg_back_duty),1},{"hand",offsetof(Status,cfg_hand),1},{"opts",offsetof(Status,cfg_opts),1},
+          {"load",offsetof(Status,cfg_load),2},{"back",offsetof(Status,cfg_back_ms),1},{"hand",offsetof(Status,cfg_hand),1},{"opts",offsetof(Status,cfg_opts),1},
           {"speed",offsetof(Status,speed),1}};
         int nf=sizeof f/sizeof f[0],k;for(k=0;k<nf&&strcmp(f[k].n,argv[2]);k++);
         if(k==nf)fail("field");
+        if(f[k].off==offsetof(Status,cfg_back_ms)){
+            char *end;
+            long steps=strtol(argv[3],&end,10);
+            if(end==argv[3]||*end||steps<0||steps>BACK_MAX)fail("back requires 0..25 steps");
+            readst();
+            if(st.version<7 && steps>12)fail("older firmware supports at most 12 steps");
+            if(st.state!=ST_IDLE||st.init_stage||st.fault||st.blocked)fail("back requires normal idle");
+        }
         if(f[k].sz==2)put16(f[k].off,atoi(argv[3]));else put8(f[k].off,atoi(argv[3]));
         watch=0;
     } else fail("unknown command");

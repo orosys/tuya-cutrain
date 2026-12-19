@@ -10,6 +10,7 @@
 #endif
 
 #define ST_BASE 0x0280
+#define BACK_MAX 25u  /* steps of 8 ms and one Hall transition each */
 
 enum { ST_IDLE, ST_SETTLE, ST_RUN, ST_COAST, ST_BACK };
 enum { WHY_NONE, WHY_ARRIVED, WHY_END_OPEN, WHY_END_CLOSE, WHY_OBSTACLE,
@@ -94,8 +95,8 @@ typedef struct {
     uint8_t  seat_coast;    /* learned coast after a slow soft-end stop (RAM) */
     uint8_t  init_stage;    /* power-on initialization: 0 done, 1 waiting, 2/3 learning */
     /* v8 */
-    uint8_t  cfg_back_ms;   /* clutch release: reverse kick after each stop, hall counts (0 = off), max 300 ms */
-    uint8_t  cfg_back_duty; /* PWM % of the kick */
+    uint8_t  cfg_back_ms;   /* legacy name: 0..25 steps, NOT milliseconds. DP106 uses ms. */
+    uint8_t  cfg_back_duty; /* reserved for layout compatibility, full duty only */
     /* status format 5: most recent obstacle lock, retained until reset */
     int16_t  block_pos;
     uint8_t  block_why;

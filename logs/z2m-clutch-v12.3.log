@@ -1,0 +1,3 @@
+PASS 13 release limits, echo-only state, milliseconds and configuration metadata
+PASS invalid writes/reports, mismatched endpoints, group and placeholder rejected
+PASS direction, speed and release configuration queued separately, mixed position report intact
