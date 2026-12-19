@@ -1,8 +1,8 @@
-/* DS82 curtain firmware v7 — Claude, 2026-12-17
+/* DS82 curtain firmware v12.2
  * STM8S003F3 @16 MHz HSI, OPT2=0x01 (PC5 = TIM2_CH1)
  *
  *   PC5  MOSFET gate      PC3  direction relay (HIGH = on)
- *   PB4/PB5 hall A/B (EXTI)   PD3 AIN4 current   PA3 OPEN, PA2 CLOSE (active low)
+ *   PB4/PB5 hall A/B (EXTI)   PD3 AIN4 current   PA3 OPEN, PA2 CLOSE (active high)
  *   PD5 UART1 TX -> TYZS3, PD6 UART1 RX <- TYZS3, 9600 8N1, Tuya Zigbee MCU protocol
  *
  * v1 (Claude): hall-ISR position, stall-learned ends, seat re-zero, EEPROM
@@ -25,9 +25,11 @@
  *   Idle relay = opening drive direction, so hand opening stays free after a
  *   direction reverse.
  *
+ * v12.2: bound motor-only clutch motion, keep manual travel and support
+ *   supervised endpoint recovery from an obstacle lock via PD1.
  * Position = hall quadrature counts, 0 = closed end, travel = open end.
  * A stall far from an end is an obstacle: stop, never reverse. Relay
- * changes only with gate off and the shaft at rest.
+ * changes only with gate off. Hand assist may track manual rotation.
  */
 #include <stdint.h>
 #include "status.h"
@@ -113,7 +115,7 @@
 #define BACK_MS 8u      /* kick: up to N hall counts or N*8 ms */
 #define BACK_DUTY 100u   /* full on: no 2 kHz PWM whine */
 #endif
-#define BACK_MAX_MS 40u     /* kick time limit (full-on pulse) */
+#define BACK_TAIL_MS 40u    /* bounded motor run-down after de-energizing the clutch */
 #define HOLD_SLOW_MS 3000u
 #define HOLD_FLIP_MS 6000u
 #define HOLD_PAIR_MS 10000u
@@ -206,16 +208,21 @@ static uint8_t ee_slot;
 static uint8_t crc8(uint8_t a)
 {
     uint8_t i, j, c = 0xFF;
-    for (i = 1; i < 11; i++) {
-        c ^= EE[a + i];
-        for (j = 0; j < 8; j++) c = (uint8_t)((c << 1) ^ ((c & 0x80u) ? 7u : 0u));
+    const volatile uint8_t *p = EE + a + 1;
+    for (i = 10; i; --i) {
+        c ^= *p++;
+        for (j = 8; j; --j) {
+            if (c & 0x80u) c = (uint8_t)((c << 1) ^ 7u);
+            else c <<= 1;
+        }
     }
     return c;
 }
 static uint8_t slot_ok(uint8_t a)
 {
-    return EE[a] == 0xB7 && EE[a + 1] == 0x52 && (uint8_t)(EE[a + 3] ^ EE[a + 10]) == 0xFF &&
-           crc8(a) == EE[a + 11];
+    const volatile uint8_t *p = EE + a;
+    return p[0] == 0xB7 && p[1] == 0x52 && (uint8_t)(p[3] ^ p[10]) == 0xFF &&
+           crc8(a) == p[11];
 }
 static void ee_put(uint8_t a, uint8_t v)
 {
@@ -237,7 +244,7 @@ static void ee_save(uint8_t dirty)
     uint8_t a = ee_slot == SLOT_A ? SLOT_B : SLOT_A, i;
     uint8_t f = (uint8_t)(s.flags & (F_CAL | F_OPENDIR | F_POSVALID));
     uint8_t img[11];
-    if (s.init_stage) return;                /* keep the old calibration until init completes */
+    if (s.init_stage || s.blocked) return;   /* never save an unverified position */
     if (dirty) f |= 0x80u;
     if (!(s.cfg_opts & O_SLOW)) f |= 0x10u;  /* slow-down off (key setting) */
     img[1] = 0x52; img[2] = (uint8_t)(s.ee_gen + 1u); img[3] = f;
@@ -259,31 +266,35 @@ static void ee_save(uint8_t dirty)
 static void ee_load(void)
 {
     uint8_t a = 0, f;
+    const volatile uint8_t *slot;
     uint8_t oka = slot_ok(SLOT_A), okb = slot_ok(SLOT_B);
     if (oka && okb) a = ((int8_t)(EE[SLOT_B + 2] - EE[SLOT_A + 2]) > 0) ? SLOT_B : SLOT_A;
     else if (oka) a = SLOT_A;
     else if (okb) a = SLOT_B;
     if (!a) return;
     ee_slot = a;
-    s.ee_gen = EE[a + 2];
-    f = EE[a + 3];
-    s.travel = ((uint16_t)EE[a + 4] << 8) | EE[a + 5];
-    s.coast_est = EE[a + 8] > 100 ? 15 : EE[a + 8];
-    s.speed = EE[a + 9];
+    slot = EE + a;
+    s.ee_gen = slot[2];
+    f = slot[3];
+    s.travel = ((uint16_t)slot[4] << 8) | slot[5];
+    s.coast_est = slot[8] > 100 ? 15 : slot[8];
+    s.speed = slot[9];
     s.flags = (uint8_t)(f & F_OPENDIR);
     if (f & 0x10u) s.cfg_opts &= (uint8_t)~O_SLOW;
     if ((f & F_CAL) && s.travel >= MIN_TRAVEL && s.travel <= MAX_TRAVEL) {
         s.flags |= F_CAL;
         if ((f & F_POSVALID) && !(f & 0x80u)) {
-            s.pos = (int16_t)(((uint16_t)EE[a + 6] << 8) | EE[a + 7]);
+            s.pos = (int16_t)(((uint16_t)slot[6] << 8) | slot[7]);
             s.flags |= F_POSVALID;
         }
     } else s.travel = 0;
 }
 
 /* ---------------- hardware helpers ---------------- */
+static uint8_t back_tail;
 static void gate_off(void)
 {
+    if (s.state == ST_BACK && s.duty) back_tail = BACK_TAIL_MS;
     TIM2_CCER1 = 0;
     PC_ODR &= (uint8_t)~GATE_BIT;
     TIM2_CR1 = 0;
@@ -315,18 +326,18 @@ static uint8_t relay_quiet;              /* ms since the relay last changed (sat
 static void relay(uint8_t on)
 {
     if ((TIM2_CCER1 & 1u) || (PC_IDR & GATE_BIT)) gate_off();   /* never switch under load */
-    if (((PC_ODR & RELAY_BIT) != 0) != (on != 0)) relay_quiet = 0;
-    if (on) PC_ODR |= RELAY_BIT; else PC_ODR &= (uint8_t)~RELAY_BIT;
+    if (REL_NOW != on) { PC_ODR ^= RELAY_BIT; relay_quiet = 0; }
 }
+static uint8_t relay_for(uint8_t open) { return (s.flags & F_OPENDIR) ? open : !open; }
 static uint8_t idle_rel(void)
 {
-    return (uint8_t)((s.pos < (int16_t)(s.travel >> 1)) == ((s.flags & F_OPENDIR) != 0));
+    return relay_for(s.pos < (int16_t)(s.travel >> 1));
 }
 static uint16_t adc_read(void)
 {
     uint16_t v;
 #ifndef HOST_TEST
-    /* the 1 ms tick is phase-locked to the 2 kHz PWM: wait for the on-phase,
+    /* the 1 ms tick is phase-locked to the 20 kHz PWM: wait for the on-phase,
      * otherwise a partial duty may always sample the off-phase (reads 0) */
     if ((TIM2_CCER1 & 1u) && s.duty < 100u) { uint16_t n = 0; while (!(PC_IDR & GATE_BIT) && ++n < 700u) {} }
 #endif
@@ -344,31 +355,48 @@ static uint8_t speed_cap(void) { return (uint8_t)(30u + ((uint16_t)s.speed * 70u
 static uint16_t edges_seen;     /* q_edges at last ms */
 static uint16_t since_edge;
 static int16_t last_d;          /* open-positive delta of the last ms */
-static int16_t last_raw;        /* CW-positive delta of the last ms */
 static int16_t idle_saved_pos;
+static uint8_t pend;              /* 0 none, else C_OPEN/C_CLOSE/C_GOTO */
+
+static uint8_t arrived(void)
+{
+    return (uint8_t)(s.why - WHY_ARRIVED) <= WHY_END_CLOSE - WHY_ARRIVED || s.why == WHY_LIMIT;
+}
 
 static void take_delta(void)
 {
     int16_t d;
     uint16_t e;
     DI(); d = q_delta; q_delta = 0; e = q_edges; EI();
-    last_raw = d;
     if (!(s.flags & F_OPENDIR)) d = -d;
-    s.pos += d;
-    last_d = d;
+    if (d && s.state == ST_COAST && since_edge >= HAND_RELEASE_MS && !pend && !s.init_stage && arrived())
+        s.state = ST_IDLE;  /* fresh stroke, not part of the measured coast */
     if (e != edges_seen) { s.edges += (uint16_t)(e - edges_seen); edges_seen = e; since_edge = 0; }
     else if (since_edge < 0xFFFF) since_edge++;
+    /* The release motor can turn inside the clutch play. Only its own
+     * direction, during the pulse and a bounded tail, is excluded. Never
+     * restore an old position after waiting for the shaft to go quiet. */
+    if (s.state == ST_BACK && (s.duty || back_tail) && s.edges <= s.cfg_back_ms &&
+        ((d < 0) == ((s.flags & F_OPENING) != 0))) d = 0;
+    if (back_tail) back_tail--;
+    s.pos += d;
+    last_d = d;
 }
 
 static uint8_t pos_known(void) { return (s.flags & (F_CAL | F_POSVALID)) == (F_CAL | F_POSVALID); }
 
 static int16_t end_margin(void);
 
+/* Share one unsigned, wide calculation. STM8 int is only 16 bits. */
+static uint16_t scale(uint16_t n, uint16_t factor, uint16_t divisor, uint16_t add)
+{
+    return (uint16_t)(((uint32_t)n * factor + add) / divisor);
+}
+
 static uint8_t percent(void)
 {
-    int32_t p;
     int16_t band;
-    if (!pos_known()) return 255;
+    if (!pos_known() || (s.blocked && s.init_stage)) return 255;
     /* the curtain springs back a few counts after stalling at an end:
      * report the end itself (0 must read CLOSE in Zigbee2MQTT) */
     band = (int16_t)(s.travel / 50u);
@@ -376,10 +404,7 @@ static uint8_t percent(void)
     band += end_margin();                    /* soft ends rest a margin inside */
     if (s.pos <= band) return 0;
     if (s.pos >= (int16_t)s.travel - band) return 100;
-    p = ((int32_t)s.pos * 100 + (s.travel >> 1)) / s.travel;
-    if (p < 0) p = 0;
-    if (p > 100) p = 100;
-    return (uint8_t)p;
+    return (uint8_t)scale((uint16_t)s.pos, 100, s.travel, s.travel >> 1);
 }
 
 /* ---------------- Tuya reports ---------------- */
@@ -418,12 +443,10 @@ static void report_all(void) { report(0x06, next_seq(), R_STATE | R_POS | R_DIR 
 
 /* ---------------- motion ---------------- */
 static uint16_t run_t, state_t;
-static int16_t back_pos;
 static int16_t limit;             /* seat overrun bound / raw open ref */
 static int16_t start_pos;
 static uint16_t bad_start;
 static uint8_t load_ms;
-static uint8_t pend;              /* 0 none, else C_OPEN/C_CLOSE/C_GOTO */
 static uint8_t pend_pct;
 static uint16_t adc_peak;
 static uint16_t report_t;
@@ -464,7 +487,8 @@ static void end_reached(uint8_t opening)
     }
 }
 
-static int16_t pct_counts(uint8_t pct) { return (int16_t)(((int32_t)s.travel * pct + 50) / 100); }
+static int16_t pct_counts(uint8_t pct) { return (int16_t)scale(s.travel, pct, 100, 50); }
+static int16_t zone_counts(uint8_t pct) { return (int16_t)scale(s.travel, pct, 100, 0); }
 
 /* soft end: 1% (min 3 counts) inside the learned stall point, where the
  * curtain rests after springing back */
@@ -477,13 +501,18 @@ static int16_t end_margin(void)
 /* calibrated: set target. 0/100 = soft end with slow approach (F_SEAT).
  * returns remaining counts (<=0: already there) */
 static uint8_t slow_on;                  /* slow zone before the target this move */
+static int16_t remaining(uint8_t open)
+{
+    int16_t d = s.target - s.pos;
+    return open ? d : -d;
+}
 static int16_t set_goal(uint8_t pct, uint8_t open)
 {
     int16_t rem, full;
     uint8_t end = pct == 0 || pct == 100;
     s.flags &= (uint8_t)~F_SEAT;
     s.target = end ? (pct ? (int16_t)s.travel - end_margin() : end_margin()) : pct_counts(pct);
-    rem = open ? s.target - s.pos : s.pos - s.target;
+    rem = remaining(open);
     full = rem - (int16_t)s.coast_est - 2;
     /* slow approach: option on, or a short step inside the full-speed coast */
     slow_on = (s.cfg_opts & O_SLOW) || full <= 0;
@@ -506,7 +535,7 @@ static uint8_t start_duty = 30, ramp_base = 30;
 
 static void go(uint8_t open)
 {
-    uint8_t r = (uint8_t)(open == ((s.flags & F_OPENDIR) != 0));
+    uint8_t r = relay_for(open);
     /* relay already in place and settled (idle off, or hand assist): no settle wait */
     uint8_t ready = (((PC_ODR & RELAY_BIT) != 0) == r) && relay_quiet >= RELAY_SETTLE_MS && s.state == ST_IDLE;
     s.assist = 0;
@@ -552,27 +581,35 @@ enum { IN_NONE, IN_WAIT, IN_FIRST, IN_SECOND, IN_VERIFY };
 static uint16_t init_t, init_travel;     /* travel before the init (fallback) */
 static uint16_t init_cand;               /* first measurement when it disagreed */
 #define EE_INIT_TRY 0x40                 /* consecutive power-on inits not finished */
+#define EE_RECOVER 0xA0                  /* interrupted supervised recovery, plus F_OPENING */
 static uint8_t init_pct;                 /* saved position, 255 = unknown */
+static uint8_t hold_key;
 
 /* init interrupted or an end not confirmed: keep the previous travel */
 static void init_try(uint8_t v) { ee_put(EE_INIT_TRY, v); ee_lock(); }
 
 static void init_fallback(void)
 {
-    init_try(0);                             /* init ended (done, failed or cancelled) */
+    if (s.blocked) {                         /* interrupted supervised recovery */
+        s.travel = init_travel;
+        s.flags = (s.flags & F_OPENDIR) | F_CAL | (home_open ? F_OPENING : 0u);
+        return;
+    }
+    init_try(0);
     if ((s.flags & F_CAL) || !init_travel) return;
     s.travel = init_travel; s.flags |= F_CAL;
     if (s.state == ST_IDLE && s.why == WHY_END_CLOSE) { s.pos = 0; s.flags |= F_POSVALID; }
     else if (s.state == ST_IDLE && s.why == WHY_END_OPEN) { s.pos = (int16_t)s.travel; s.flags |= F_POSVALID; }
 }
 
-/* remote = Zigbee or SWIM; local = keys or hand pull */
-static void request(uint8_t kind, uint8_t pct, uint8_t remote)
+/* The jack can be controlled by an external automation too. */
+static void request(uint8_t kind, uint8_t pct)
 {
+    if (s.blocked && s.init_stage) { gate_off(); kind = C_STOP; } /* cut before EEPROM */
     if (s.init_stage > IN_WAIT) init_fallback();
     s.init_stage = 0;                        /* a user command replaces the power-on init */
     if (kind == C_STOP) {
-        pend = 0;
+        pend = hold_key = 0;
         if (s.state == ST_BACK) {
             gate_off();
             state_t = RELAY_SETTLE_MS + 1u; /* also cancel a kick not yet started */
@@ -583,8 +620,7 @@ static void request(uint8_t kind, uint8_t pct, uint8_t remote)
         return;
     }
     if (s.fault) { s.why = WHY_FAULT; return; }
-    if (remote && s.blocked) { s.why = WHY_BLOCKED; return; }
-    if (!remote) s.blocked = 0;
+    if (s.blocked) { s.why = WHY_BLOCKED; return; }
     switch (s.state) {
     case ST_IDLE:
     case ST_SETTLE:                          /* gate still off: restart cleanly */
@@ -617,16 +653,27 @@ static void request(uint8_t kind, uint8_t pct, uint8_t remote)
 }
 
 /* hall stopped or sustained load */
-static void stall_event(uint8_t mid_why)
+static void stall_event(uint8_t mid_why, int16_t moved)
 {
-    if (s.flags & F_SEEK) { end_reached(moving_open()); return; }
+    if (s.flags & F_SEEK) {
+        /* During recovery, a dead encoder or no start is not an end. */
+        if (s.blocked && (mid_why != WHY_OVERLOAD || moved < WRONG_WAY_COUNTS))
+            begin_stop(WHY_NOSTART);
+        else end_reached(moving_open());
+        return;
+    }
     /* calibrated (incl. seat): only a stall near the end counts as the end */
     if (pos_known()) {
         int16_t to_end = moving_open() ? (int16_t)s.travel - s.pos : s.pos;
-        if (to_end <= (int16_t)((s.travel * s.cfg_end_pct) / 100u)) { end_reached(moving_open()); return; }
+        if (to_end <= zone_counts(s.cfg_end_pct)) { end_reached(moving_open()); return; }
     }
+    pend = 0;
     begin_stop(s.edges ? mid_why : WHY_NOSTART);
-    if (s.cfg_opts & O_OBSTLOCK) s.blocked = 1;
+    if (s.cfg_opts & O_OBSTLOCK) {
+        s.blocked = 1;
+        s.block_pos = s.pos;
+        s.block_why = s.why;
+    }
 }
 
 /* safety load limit scales with PWM (stall current falls with duty) */
@@ -648,15 +695,16 @@ static void run_ms_step(void)
     if (a > adc_peak) adc_peak = a;
     if (a >= s.cfg_oc) { begin_stop(WHY_OVERCURRENT); return; }
 
+    rem = (s.flags & F_SEEK) ? 0 : remaining(moving_open());
     cap = speed_cap();
+    if (s.blocked && cap > 50) cap = 50;
     if ((s.flags & F_SEAT) && slow_on) {     /* slow zone before the target */
-        int16_t zone = (int16_t)((s.travel * s.cfg_slow_pct) / 100u);
+        int16_t zone = zone_counts(s.cfg_slow_pct);
         if (zone < 20) zone = 20;
-        rem = moving_open() ? s.target - s.pos : s.pos - s.target;
         if (rem <= zone && cap > s.cfg_slow_duty) cap = s.cfg_slow_duty;
     }
     if (s.cfg_ramp_ms && run_t < s.cfg_ramp_ms) {
-        uint16_t p = ramp_base + (uint16_t)(((uint32_t)(100u - ramp_base) * run_t) / s.cfg_ramp_ms);
+        uint16_t p = ramp_base + scale(run_t, 100u - ramp_base, s.cfg_ramp_ms, 0);
         if (p < cap) cap = (uint8_t)p;
     }
     if (cap != s.duty) gate_duty(cap);
@@ -673,19 +721,17 @@ static void run_ms_step(void)
         return;
     }
     if (run_t >= LOAD_START_MS && a >= load_limit()) {
-        if (++load_ms >= LOAD_HOLD_MS) { stall_event(WHY_OVERLOAD); return; }
+        if (++load_ms >= LOAD_HOLD_MS) { stall_event(WHY_OVERLOAD, moved); return; }
     } else load_ms = 0;
     if ((!s.edges && run_t >= s.cfg_start_ms) || (s.edges && since_edge >= s.cfg_stall_ms)) {
-        stall_event(WHY_OBSTACLE);
+        stall_event(WHY_OBSTACLE, moved);
         return;
     }
     if (run_t >= s.cfg_seek_ms) { begin_stop(WHY_TIMEOUT); return; }
     if (s.flags & F_SEAT) {                  /* stop at the soft end, no contact */
-        rem = moving_open() ? s.target - s.pos : s.pos - s.target;
         /* in the slow zone use the learned slow coast, else the full one */
         if (rem <= (int16_t)(s.duty <= s.cfg_slow_duty ? s.seat_coast : s.coast_est)) { begin_stop(WHY_LIMIT); return; }
     } else if (!(s.flags & F_SEEK)) {
-        rem = moving_open() ? s.target - s.pos : s.pos - s.target;
         if (rem <= (int16_t)s.coast_est) { begin_stop(WHY_ARRIVED); return; }
     }
     if (++report_t >= 1000) { report_t = 0; report_position(); }
@@ -693,7 +739,7 @@ static void run_ms_step(void)
 
 static void motion_ms(void)
 {
-    state_t++;
+    if (state_t != 0xffffu) state_t++;   /* never wrap into another release pulse */
     switch (s.state) {
     case ST_SETTLE:
         if (state_t >= RELAY_SETTLE_MS) {
@@ -709,21 +755,20 @@ static void motion_ms(void)
         break;
     case ST_COAST:
         if (since_edge >= COAST_QUIET_MS || state_t >= COAST_MAX_MS) {
-            if (since_edge < COAST_QUIET_MS && adc_read() >= 6u) {   /* driven 3 s after gate off */
+            if (since_edge < COAST_QUIET_MS) {
+                if (adc_read() < 6u) { state_t = 0; s.why = WHY_USER; break; }
                 s.fault = WHY_COAST_TIMEOUT;
                 s.flags &= (uint8_t)~F_POSVALID;
                 pend = 0;
             }
             if (s.why == WHY_ARRIVED && !s.fault) {   /* learn coast overshoot (normal stops only) */
-                int16_t over = moving_open() ? s.pos - s.target : s.target - s.pos;
-                over += s.coast_est;
+                int16_t over = s.coast_est - remaining(moving_open());
                 if (over < 0) over = 0;
                 if (over > 100) over = 100;
                 s.coast_est = (uint8_t)(((uint16_t)s.coast_est * 3u + (uint16_t)over + 2u) / 4u);
             }
             if (s.why == WHY_LIMIT && !s.fault && stop_duty <= s.cfg_slow_duty) {   /* learn slow soft-end coast */
-                int16_t over = moving_open() ? s.pos - s.target : s.target - s.pos;
-                over += s.seat_coast;
+                int16_t over = s.seat_coast - remaining(moving_open());
                 if (over < 0) over = 0;
                 if (over > 40) over = 40;
                 s.seat_coast = (uint8_t)(((uint16_t)s.seat_coast + (uint16_t)over + 1u) / 2u);
@@ -733,25 +778,27 @@ static void motion_ms(void)
             idle_saved_pos = s.pos;
             report_position();
             /* Release the clutch only on normal arrival or a confirmed end. */
-            if (!pend && s.cfg_back_ms && !s.fault &&
-                ((uint8_t)(s.why - WHY_ARRIVED) <= WHY_END_CLOSE - WHY_ARRIVED || s.why == WHY_LIMIT)) {
-                relay(!(moving_open() == ((s.flags & F_OPENDIR) != 0)));
-                s.state = ST_BACK; state_t = 0; s.edges = 0; back_pos = s.pos;
+            if (!pend && s.cfg_back_ms && !s.fault && !s.blocked && arrived()) {
+                relay(!relay_for(moving_open()));
+                s.state = ST_BACK; state_t = 0; s.edges = 0;
             }
         }
         break;
-    case ST_BACK:                            /* edges here are not hand movement */
-        if (state_t == RELAY_SETTLE_MS) { gate_start(100u); s.edges = 0; }
+    case ST_BACK:
+        /* A fresh manual movement cancels a not-yet-fired kick. Pending
+         * commands still wait for quiet, using the updated position. */
+        if (last_d) {
+            if (s.duty) { gate_off(); last_d = 0; } /* keep travel, not a powered start gesture */
+            if (state_t <= RELAY_SETTLE_MS) state_t = RELAY_SETTLE_MS + 1u;
+            if (!pend && !s.init_stage && s.why != WHY_USER) s.state = ST_IDLE;
+        } else if (state_t == RELAY_SETTLE_MS) gate_start(100u);
         else if (s.duty && (s.edges >= s.cfg_back_ms || state_t >= RELAY_SETTLE_MS + (s.cfg_back_ms << 3))) gate_off();
-        else if (!s.duty && state_t > RELAY_SETTLE_MS && since_edge >= COAST_QUIET_MS) {
-            s.pos = back_pos;                    /* kick turns the motor inside the clutch play only */
-            s.state = ST_IDLE; idle_saved_pos = s.pos;   /* hand_ms restores the idle relay */
-        }
+        else if (!s.duty && state_t > RELAY_SETTLE_MS && !back_tail && since_edge >= COAST_QUIET_MS) s.state = ST_IDLE;
         break;
     default:
         break;
     }
-    /* Dispatch only from rest, with the kick over and the pre-kick position restored. */
+    /* Dispatch from rest, using the latest measured position. */
     if (s.state == ST_IDLE && pend) { uint8_t k = pend; pend = 0; start_move(k, pend_pct); }
 }
 
@@ -765,14 +812,15 @@ static void motion_ms(void)
  * off = close; its changeover gap is shorter than the debounce.
  * Board button (PD1):
  *           short (< 3 s, on release): toggle (opposite of the last move); while moving: stop
+ *           blocked: hold 3 s and keep holding to verify both ends
  *           hold 3 s (1 relay click): destination slow-down on/off
  *           hold 6 s (2 clicks): reverse direction
  *           hold 10 s (3 clicks): Zigbee pairing          (act on release) */
 static void start_init(void);
+static uint8_t available(void) { return s.state == ST_IDLE && !s.fault && !s.blocked; }
 static void init_now(void)
 {
-    if (s.state != ST_IDLE || s.fault) return;
-    s.blocked = 0;
+    if (!available()) return;
     start_init(); init_t = INIT_DELAY_MS - 1u;
 }
 static uint16_t led_t, led_flash, pair_t;
@@ -780,21 +828,21 @@ static uint8_t led_ok;                   /* confirm pattern: 1 steady, 0 blinkin
 static void pair(void) { uint8_t m = 1; tx_frame(0x03, next_seq(), &m, 1); s.net = 255; pair_t = 60000u; }
 static void flip(void)
 {
-    if (s.state != ST_IDLE || s.fault) return;
+    if (!available()) return;
     s.flags ^= F_OPENDIR;
     if (s.flags & F_CAL) s.pos = (int16_t)s.travel - s.pos;
     idle_saved_pos = s.pos;
     ee_save(0);
 }
 
-static uint8_t key_cand, key_cnt, hold_key, click_t;
+static uint8_t key_cand, key_cnt, click_t;
 static uint16_t hold_ms;
 
 static void on_button(uint8_t down)
 {
     uint16_t h = hold_ms;
     if (down) {
-        if (s.state != ST_IDLE) request(C_STOP, 0, 0);
+        if (s.state != ST_IDLE) request(C_STOP, 0);
         else { hold_key = 1; hold_ms = 0; }
         return;
     }
@@ -806,23 +854,34 @@ static void on_button(uint8_t down)
     else {
         uint8_t k = (s.flags & F_OPENING) ? C_CLOSE : C_OPEN;   /* mid: opposite of the last move */
         if (s.pct == 100) k = C_CLOSE; else if (s.pct == 0) k = C_OPEN;   /* at an end: the other end */
-        request(k, 0, 0);
+        request(k, 0);
     }
 }
 
 static void keys_ms(void)
 {
     uint8_t raw = KEYS_RAW;
+    /* Recovery is hold-to-run. Stop on the first released sample. */
+    if (s.blocked && s.init_stage && !(raw & 4u)) request(C_STOP, 0);
     if (raw != key_cand) { key_cand = raw; key_cnt = 0; }
     else if (key_cnt < KEY_DEBOUNCE && ++key_cnt == KEY_DEBOUNCE && raw != s.keys) {
         uint8_t d = raw ^ s.keys, was = s.keys & 3u;
         s.keys = raw;
         raw &= 3u;                           /* jack: act on a new contact; leaving 3+4 (stop) does nothing */
-        if ((d & 3u) && raw && was != 3u) request(raw == 1u ? C_OPEN : raw == 2u ? C_CLOSE : C_STOP, 0, 0);
+        if ((d & 3u) && raw && was != 3u) request(raw == 1u ? C_OPEN : raw == 2u ? C_CLOSE : C_STOP, 0);
         if (d & 4u) on_button(s.keys & 4u);
     }
     if (hold_key && hold_ms < 0xFFFF) {
         hold_ms++;                           /* relay click = menu step (idle only, no drive) */
+        if (s.blocked && hold_ms == HOLD_SLOW_MS) {
+            hold_key = 0;
+            if ((raw & 4u) && raw != 7 && !s.fault && (s.flags & F_CAL) && since_edge >= COAST_QUIET_MS && s.state == ST_IDLE) {
+                home_open = moving_open();   /* first move away from the obstruction */
+                s.init_stage = IN_WAIT;
+                init_t = INIT_DELAY_MS - 1u;
+            }
+            return;
+        }
         if ((hold_ms == HOLD_SLOW_MS || hold_ms == HOLD_FLIP_MS || hold_ms == HOLD_PAIR_MS) && s.state == ST_IDLE) { relay(!IDLE_REL); click_t = 80; }
     }
     if (click_t) click_t--;               /* hand_ms puts the relay back */
@@ -836,13 +895,13 @@ static void led_ms(void)
 {
     uint8_t on;
     led_t++;
-    if (hold_key && hold_ms >= HOLD_SLOW_MS) {
+    if (s.fault || s.blocked) on = (led_t & (s.init_stage ? 512u : 128u)) != 0;
+    else if (hold_key && hold_ms >= HOLD_SLOW_MS) {
         uint16_t ph = led_t % 1200u;
         uint8_t n = hold_ms >= HOLD_PAIR_MS ? 3 : hold_ms >= HOLD_FLIP_MS ? 2 : 1;
         on = ph < n * 300u && (ph % 300u) < 150u;
     } else if (s.keys & 4u) on = 1;
     else if (led_flash) { led_flash--; on = led_ok || (led_flash & 128u); }
-    else if (s.fault || s.blocked) on = (led_t & 128u) != 0;
     else if (s.init_stage) on = (led_t & 512u) != 0;
     else if (pair_t) { pair_t--; if (s.net == 1) pair_t = 0; on = (led_t & 256u) != 0; }
     else on = s.state != ST_IDLE;
@@ -850,40 +909,36 @@ static void led_ms(void)
 }
 
 /* ---------------- hand movement ----------------
- * Idle: gate off, relay off. The freewheel diode (MOT1 -> +24 V) shorts the
+ * Idle: gate off, relay pointing at the far end. The freewheel diode (MOT1 -> +24 V) shorts the
  * motor when it is turned by hand in the direction the current relay state
  * does NOT drive, so that direction feels braked. Hand assist switches the
  * relay to the state that drives the moved direction (CW: relay on), which
- * leaves the diode reverse biased. Relay returns off after 1.5 s quiet. */
-static uint8_t hand_active;
+ * leaves the diode reverse biased. Relay returns to idle after 1.5 s quiet. */
 static int16_t hand_net;
 #define ASSIST_QUIET_MS 1500u
-static void hand_ms(uint16_t quiet_before)
+static void hand_ms(void)
 {
-    if (s.state != ST_IDLE) { hand_active = 0; return; }
+    if (s.state != ST_IDLE || s.fault) { hand_net = 0; return; }
     if (s.assist && since_edge >= ASSIST_QUIET_MS) s.assist = 0;
     if (!s.assist && !click_t && since_edge >= ASSIST_QUIET_MS && REL_NOW != IDLE_REL) relay(IDLE_REL);   /* shaft at rest only */
-    if (last_d) {
-        if (!hand_active && quiet_before >= COAST_QUIET_MS) { hand_active = 1; hand_net = 0; }
-        if (hand_active) {
-            hand_net += last_d;
-            /* assist once moved >= 3 counts one way (hall jitter must not click the relay) */
-            if ((s.cfg_opts & O_HANDASSIST) && !s.fault && (hand_net >= 3 || hand_net <= -3)) {
-                uint8_t want = (uint8_t)((hand_net > 0) == ((s.flags & F_OPENDIR) != 0));
-                if (want != REL_NOW) { relay(want); s.assist = 1; }
-            }
-        }
-    } else if (hand_active) {
-        int16_t n = hand_net;
-        if (since_edge >= HAND_RELEASE_MS) hand_active = 0;   /* let go below the threshold */
-        if (n >= (int16_t)s.cfg_hand || n <= -(int16_t)s.cfg_hand) {   /* start at once, hand still on */
-            hand_active = 0;
-            s.blocked = 0;                     /* moved by hand: remote allowed again */
-            if ((s.cfg_opts & O_HANDPULL) && pos_known() && !s.fault && !(s.keys & 4u)) {
-                start_duty = HAND_START_DUTY;    /* curtain already loosened by hand */
-                request(n > 0 ? C_OPEN : C_CLOSE, 0, 0);
-                start_duty = s.state == ST_IDLE ? 30 : start_duty;
-            }
+    /* A new stroke can start as soon as the old one has expired. */
+    if (s.init_stage || s.keys >= 3u) { hand_net = 0; return; } /* STOP or PD1 */
+    if (since_edge >= HAND_RELEASE_MS) hand_net = 0;
+    if (!last_d) return;
+    hand_net += last_d;
+    if ((s.cfg_opts & O_HANDASSIST) && (hand_net >= 3 || hand_net <= -3)) {
+        uint8_t want = relay_for(hand_net > 0);
+        if (want != REL_NOW) { relay(want); s.assist = 1; }
+    }
+    if (hand_net >= (int16_t)s.cfg_hand || hand_net <= -(int16_t)s.cfg_hand) {
+        uint8_t k = hand_net > 0 ? C_OPEN : C_CLOSE;
+        hand_net = 0;
+        if (!pos_known() || (s.blocked && ((k == C_OPEN) == moving_open()))) return;
+        s.blocked = 0;
+        if (s.cfg_opts & O_HANDPULL) {
+            start_duty = HAND_START_DUTY;
+            request(k, 0);
+            if (s.state == ST_IDLE) start_duty = 30;
         }
     }
 }
@@ -892,7 +947,7 @@ static void hand_ms(uint16_t quiet_before)
  * The saved position cannot be trusted after a power loss (the curtain may
  * have been moved by hand while unpowered) and the rail may have changed.
  * INIT_DELAY_MS after power-up both ends are found again with current
- * sensing: the end nearer the saved position first, then the other one
+ * sensing: the end farther from the saved position first, then the other one
  * (travel re-learned), then back to the saved position (unknown: closed).
  * State/vars are declared before request(). */
 static uint16_t udiff(uint16_t a, uint16_t b) { return a > b ? a - b : b - a; }
@@ -904,7 +959,8 @@ static void init_ms(void)
     switch (s.init_stage) {
     case IN_WAIT:
         if (++init_t < INIT_DELAY_MS) return;
-        init_try((uint8_t)(EE[EE_INIT_TRY] + 1u));   /* cleared when finished */
+        init_try(s.blocked ? (EE_RECOVER | (s.flags & F_OPENING)) : (uint8_t)(EE[EE_INIT_TRY] + 1u));
+        if (s.blocked && s.ee_err) { s.init_stage = IN_NONE; return; }
         init_travel = (s.flags & F_CAL) ? s.travel : 0;
         s.flags &= (uint8_t)~(F_CAL | F_POSVALID | F_HAVEOPEN);
         have_close = 0;
@@ -917,6 +973,19 @@ static void init_ms(void)
         start_move(s.why == WHY_END_CLOSE ? C_OPEN : C_CLOSE, 0);
         return;
     case IN_SECOND:
+        if (s.blocked) {
+            /* A shortened span can be a real obstruction. Do not adopt it
+             * or repeat the sweep. Never return to the suspect position. */
+            if (arrived() && pos_known() && udiff(s.travel, init_travel) <= init_travel / 33u) {
+                s.blocked = s.init_stage = 0;
+                ee_save(0);
+                if (s.ee_err) { s.blocked = 1; break; }
+                init_try(0);
+                report_position();
+                return;
+            }
+            break;
+        }
         /* travel changed > 10 %: an obstacle or a new rail. measure once more
          * from this end; accept only if both measurements agree */
         if ((s.flags & F_CAL) && init_travel && udiff(s.travel, init_travel) > init_travel / 10u) {
@@ -949,7 +1018,6 @@ static void start_init(void)
 /* ---------------- Tuya parser ---------------- */
 static uint8_t pf[56];
 static uint8_t pf_n, pf_gap;
-static uint16_t pf_len;
 static uint8_t net_report_t;
 static uint16_t dup_seq, dup_t;
 static uint8_t dup_sum;
@@ -964,19 +1032,20 @@ static uint8_t handle_dp(const uint8_t *d, uint8_t n)
         v = d[3 + len];                     /* last byte */
         s.last_dp = id; s.last_dp_val = v;
         if (id == 1 && type == 4) {
-            if (v == 0) request(C_OPEN, 0, 1);
-            else if (v == 1) request(C_STOP, 0, 1);
-            else if (v == 2) request(C_CLOSE, 0, 1);
+            if (v == 0) request(C_OPEN, 0);
+            else if (v == 1) request(C_STOP, 0);
+            else if (v == 2) request(C_CLOSE, 0);
             mask |= R_STATE | R_POS;
-        } else if (id == 2 && type == 2) {
-            if (len == 4 && !d[4] && !d[5] && !d[6] && v <= 100) request(C_GOTO, v, 1);
-            mask |= R_STATE | R_POS;
+        } else if ((id == 2 || id == 105) && type == 2) {
+            /* Both numeric DPs are encoded as four bytes, value <= 255. */
+            if (len == 4 && !(d[4] | d[5] | d[6])) {
+                if (id == 105) { s.speed = v; ee_pending = 1; }
+                else if (v <= 100) request(C_GOTO, v);
+            }
+            mask |= id == 105 ? R_SPEED : R_STATE | R_POS;
         } else if (id == 5 && type == 4) {
             if ((s.flags & F_OPENDIR) != (v ? F_OPENDIR : 0)) flip();
             mask |= R_DIR | R_POS;
-        } else if (id == 105 && type == 2) {
-            if (len == 4 && !d[4] && !d[5] && !d[6]) { s.speed = v; ee_pending = 1; }
-            mask |= R_SPEED;
         }
         d += len + 4u; n -= (uint8_t)(len + 4u);
     }
@@ -986,7 +1055,7 @@ static uint8_t handle_dp(const uint8_t *d, uint8_t n)
 static void handle_frame(void)
 {
     uint16_t seq = ((uint16_t)pf[3] << 8) | pf[4];
-    uint8_t cmd = pf[5], n = (uint8_t)pf_len, mask;
+    uint8_t cmd = pf[5], n = pf[7], mask;
     uint8_t *d = pf + 8;
     s.rx_frames++;
     s.last_rx_cmd = cmd;
@@ -1025,9 +1094,8 @@ static void rx_poll(void)
         if (pf_n == 1 && b != 0xAA) { pf_n = (b == 0x55); continue; }
         pf[pf_n++] = b;
         if (pf_n == 8) {
-            pf_len = ((uint16_t)pf[6] << 8) | pf[7];
-            if (pf_len > sizeof(pf) - 9u) { s.rx_err++; pf_n = 0; }
-        } else if (pf_n > 8 && pf_n == pf_len + 9u) {
+            if (pf[6] || pf[7] > sizeof(pf) - 9u) { s.rx_err++; pf_n = 0; }
+        } else if (pf_n > 8 && pf_n == pf[7] + 9u) {
             uint8_t i, sum = 0;
             for (i = 0; i < pf_n - 1u; i++) sum += pf[i];
             if (sum == pf[pf_n - 1u]) handle_frame(); else s.rx_err++;
@@ -1043,10 +1111,10 @@ static void host_cmd(void)
     if (!c) return;
     s.cmd = C_NONE;
     switch (c) {
-    case C_OPEN: case C_CLOSE: case C_STOP: request(c, 0, 1); break;
-    case C_GOTO: if (s.arg <= 100) request(C_GOTO, (uint8_t)s.arg, 1); break;
+    case C_OPEN: case C_CLOSE: case C_STOP: request(c, 0); break;
+    case C_GOTO: if (s.arg <= 100) request(C_GOTO, (uint8_t)s.arg); break;
     case C_FORGET:
-        if (s.state == ST_IDLE) {
+        if (available()) {
             s.flags &= (uint8_t)~(F_CAL | F_POSVALID | F_HAVEOPEN);
             have_close = 0; s.travel = 0; ee_save(0); report_all();
         }
@@ -1054,7 +1122,9 @@ static void host_cmd(void)
     case C_FLIP: flip(); report_all(); break;
     case C_PAIR: pair(); break;
     case C_REPORT: report_all(); break;
-    case C_CLEAR: if (s.state == ST_IDLE) { s.fault = s.opt_ok ? 0 : WHY_FAULT; s.blocked = 0; } break;
+    case C_CLEAR: if (s.state == ST_IDLE && !s.init_stage && (!s.blocked || pos_known())) {
+        s.fault = s.opt_ok ? 0 : WHY_FAULT; s.blocked = 0;
+    } break;
     case C_INIT: init_now(); break;          /* run the power-on init now (SWIM) */
     default: break;
     }
@@ -1094,7 +1164,7 @@ static void init(void)
 
     IWDG_KR = 0xCC; IWDG_KR = 0x55; IWDG_PR = 4; IWDG_RLR = 250; IWDG_KR = 0xAA;
 
-    s.magic[0] = 'C'; s.magic[1] = '2'; s.version = 4;
+    s.magic[0] = 'C'; s.magic[1] = '2'; s.version = 5;
     s.net = 255; s.coast_est = 15; s.speed = 255;
     s.cfg_seek_ms = 60000u; s.cfg_stall_ms = 400; s.cfg_start_ms = 1200;
     s.cfg_oc = 80; s.cfg_ramp_ms = 300; s.cfg_end_pct = 3; s.cfg_slow_pct = 10; s.cfg_slow_duty = 50; s.seat_coast = 2; s.cfg_back_ms = BACK_MS;
@@ -1103,7 +1173,10 @@ static void init(void)
     if (rst & 0x02u) s.flags &= (uint8_t)~F_POSVALID;  /* watchdog reset: re-sync */
     s.opt_ok = OPT2 == 0x01 && NOPT2 == 0xFE;
     if (!s.opt_ok) s.fault = WHY_FAULT;
-    if (!(rst & 0x08u) && (s.cfg_opts & O_BOOTINIT) && !s.fault) {
+    if ((EE[EE_INIT_TRY] & (uint8_t)~F_OPENING) == EE_RECOVER) {
+        s.blocked = 1;
+        s.flags = (s.flags & (F_CAL | F_OPENDIR)) | (EE[EE_INIT_TRY] & F_OPENING);
+    } else if (!(rst & 0x08u) && (s.cfg_opts & O_BOOTINIT) && !s.fault) {
         if (EE[EE_INIT_TRY] < 2u) start_init();
         else { s.flags &= (uint8_t)~F_POSVALID; init_try(0); }   /* init reset twice (weak supply?): skip once */
     }
@@ -1115,21 +1188,19 @@ static void init(void)
 
 static void loop_once(void)
 {
-    uint16_t quiet_before;
     rx_poll();
     host_cmd();
     if (!(TIM4_SR & 1u)) return;
     TIM4_SR = 0;
     IWDG_KR = 0xAA;
     s.tick++;
-    quiet_before = since_edge;
     take_delta();
     s.hall = HALL;
     if (relay_quiet < 255) relay_quiet++;
     keys_ms();
     led_ms();
     motion_ms();
-    hand_ms(quiet_before);
+    hand_ms();
     init_ms();
     s.pct = percent();
     if (pf_n && ++pf_gap >= RX_GAP_MS) { pf_n = 0; s.rx_err++; }

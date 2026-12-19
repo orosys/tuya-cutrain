@@ -31,6 +31,8 @@ static void show(int full){
       st.flags&F_OPENING?"opening ":"",st.flags&F_SEEK?"seek ":"",st.flags&F_SEAT?"seat ":"");
     if(st.fault)printf("FAULT=%s ",st.fault<NW?wn[st.fault]:"?");
     if(st.blocked)printf("BLOCKED ");
+    if(st.version>=5 && st.block_why)
+        printf("last_block=%s@%d ",st.block_why<NW?wn[st.block_why]:"?",(int16_t)U(block_pos));
     if(st.teach)printf("TEACH(open mark next) ");
     printf("speed=%u keys=%u ",st.speed,st.keys);
     printf("zb[net=%d rx=%u tx=%u err=%u last=%02x dp%u=%u]\n",st.net==255?-1:st.net,U(rx_frames),U(tx_frames),U(rx_err),st.last_rx_cmd,st.last_dp,st.last_dp_val);

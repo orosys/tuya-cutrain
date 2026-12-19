@@ -80,7 +80,7 @@ typedef struct {
     uint8_t  fault;      /* lock reason (why code), 0 = none */
     uint8_t  blocked;    /* obstacle: remote motion refused */
     uint8_t  teach;      /* 1 = closed reference set, waiting open mark */
-    uint8_t  keys;       /* debounced: bit0 OPEN, bit1 CLOSE */
+    uint8_t  keys;       /* debounced: bit0 OPEN, bit1 CLOSE, bit2 PD1 */
     uint8_t  cfg_opts;
     uint16_t cfg_load;   /* sustained load ADC raw */
     uint8_t  cfg_hand;   /* hand pull counts */
@@ -96,6 +96,9 @@ typedef struct {
     /* v8 */
     uint8_t  cfg_back_ms;   /* clutch release: reverse kick after each stop, hall counts (0 = off), max 300 ms */
     uint8_t  cfg_back_duty; /* PWM % of the kick */
+    /* status format 5: most recent obstacle lock, retained until reset */
+    int16_t  block_pos;
+    uint8_t  block_why;
 } PACKED Status;
 
 #endif

@@ -1,0 +1,4 @@
+PASS STM8 341 - 36 = 305 after clutch release, idle, PWM off
+PASS STM8 12-count hand close enters relay settle once
+PASS STM8 releasing PD1 stops PWM and preserves 346-count span
+PASS STM8 pending recovery on power-up inhibits automatic learning, both directions

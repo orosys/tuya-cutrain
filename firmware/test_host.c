@@ -11,9 +11,10 @@ volatile uint8_t regs[0x1600];
 static double mpos, vel, rail_lo = -3000, rail_hi = 1000, block_lo = 1e9, block_hi = -1e9;
 static int hall_q, fails, relay_prev, gate_prev, relay_changed_ms = 100000;
 static long now_ms;
-static double max_wrong_vel;
+static double max_wrong_vel;   /* motion opposite to commanded direction */
 static int sim_invert, sim_bad, sim_stuck, sim_load = -1;
-static long stall_ms;   /* ms with gate on while pressed against a rail end */   /* motion opposite to commanded direction */
+static int model_clutch, shaft_free;
+static long stall_ms;   /* ms with gate on while pressed against a rail end */
 static uint8_t rxq[512]; static int rxq_h, rxq_t;
 static uint8_t txcap[4096]; static int txn;
 static int frames_06, frames_01, frames_04, frames_02, frames_03;
@@ -54,7 +55,7 @@ static void module_send(uint8_t cmd, const uint8_t *d, int n)
 {
     static uint16_t seq = 0x100;
     uint8_t f[64] = {0x55, 0xAA, 0x02, seq >> 8, seq & 255, cmd, 0, n}; seq++;
-    memcpy(f + 8, d, n);
+    if (n) memcpy(f + 8, d, n);
     uint8_t sum = 0; for (int i = 0; i < 8 + n; i++) sum += f[i];
     f[8 + n] = sum;
     for (int i = 0; i < 9 + n; i++) { rxq[rxq_h] = f[i]; rxq_h = (rxq_h + 1) & 511; }
@@ -66,7 +67,7 @@ static void dp105(uint8_t v) { uint8_t d[8] = {105, 2, 0, 4, 0, 0, 0, v}; module
 static void module_send_seq(uint16_t seq, uint8_t cmd, const uint8_t *d, int n)
 {
     uint8_t f[64] = {0x55, 0xAA, 0x02, seq >> 8, seq & 255, cmd, 0, n};
-    memcpy(f + 8, d, n);
+    if (n) memcpy(f + 8, d, n);
     uint8_t sum = 0; for (int i = 0; i < 8 + n; i++) sum += f[i];
     f[8 + n] = sum;
     for (int i = 0; i < 9 + n; i++) { rxq[rxq_h] = f[i]; rxq_h = (rxq_h + 1) & 511; }
@@ -89,6 +90,14 @@ static void step(void)
     else if (gate) { vel += (dir * 0.15 * s.duty / 100.0 - vel) * 0.02; if (vel * dir < 0) { double w = fabs(vel); if (w > max_wrong_vel) max_wrong_vel = w; } }
     else if (!sim_stuck) vel *= 0.93;
     if (fabs(vel) < 1e-4) vel = 0;
+    /* When testing free play, only motor-driven release and its inertial
+     * tail turn the shaft without translating the carriage. A hand can
+     * still translate the carriage during that same interval. */
+    if (model_clutch) {
+        if (gate) shaft_free = s.state == ST_BACK;
+        else if (!vel) shaft_free = 0;
+        if (shaft_free) { rail_lo += vel; rail_hi += vel; }
+    }
     double np = mpos + vel;
     int stalled = 0;
     if (np > rail_hi) { np = rail_hi; vel = 0; stalled = gate; stall_ms += gate; }
@@ -134,11 +143,15 @@ static void boot(void)
     rx_h = rx_t = tx_h = tx_t = 0; pf_n = 0; q_delta = 0; q_edges = 0; edges_seen = 0; pend = 0; have_close = 0;
     since_edge = 0; last_reported = 254; net_report_t = 0; mcu_seq = 0;
     relay_prev = 0; gate_prev = 0; relay_quiet = 0; ee_slot = 0; key_cnt = 0;
-    hand_active = 0; hold_key = 0; click_t = 0; dup_t = 0; pf_gap = 0; ee_pending = 0; vel = 0;
+    hand_net = 0; back_tail = 0; hold_key = 0; click_t = 0; dup_t = 0; pf_gap = 0; ee_pending = 0; vel = 0;
+    start_duty = ramp_base = 30; led_t = led_flash = pair_t = 0;
+    rxq_h = rxq_t = txn = 0;
     init();
     CHECK(s.cfg_back_ms == 8, "default clutch kick 8 counts (8 ms each max)");
     if (!sim_kick) s.cfg_back_ms = 0;   /* the simulated drive has no clutch play: kick tested in v8 only */
 }
+
+static void test_manual_recovery(void);
 
 int main(void)
 {
@@ -273,14 +286,15 @@ int main(void)
     dp1(1); wait_idle(5000); dp105(255); run(400);
     CHECK(s.speed == 255, "speed 255");
 
-    /* 17. sustained load mid-travel -> OVERLOAD, blocked, local key clears */
+    /* 17. The jack can be an unattended ESP relay: it must not clear a block. */
     dp2(70); wait_idle(60000);
     dp1(2); run(1500); sim_load = 20; run(100); sim_load = -1; wait_idle(5000);
     CHECK(s.why == WHY_OVERLOAD && s.blocked, "overload why=%d blocked=%d", s.why, s.blocked);
     printf("overload: why=%d pos=%d blocked=%d\n", s.why, s.pos, s.blocked);
     { uint16_t m = s.moves; dp1(2); run(300); CHECK(s.moves == m, "remote blocked");
       REG(0x5001) = 0x04; run(500);
-      CHECK(s.moves == m + 1 && !s.blocked && s.state == ST_RUN, "key clears block"); wait_idle(60000); REG(0x5001) = 0x00; run(100); }
+      CHECK(s.moves == m && s.blocked && s.state == ST_IDLE, "jack cannot clear block");
+      REG(0x5001) = 0x00; run(100); s.cmd = C_CLEAR; run(10); dp1(2); wait_idle(60000); }
 
     /* 18. hand pull starts a move to the end */
     s.cfg_opts |= O_HANDPULL;
@@ -704,6 +718,270 @@ int main(void)
     printf("clutch kick: full-on pulse, N counts or N*8 ms after stop, no hand-pull, commands ok\n");
 
     printf("bad hall=%u tx_drop=%u rx_err=%u frames06=%d\n", s.bad, s.tx_drop, s.rx_err, frames_06);
+    test_manual_recovery();
     printf(fails ? "RESULT: %d FAILURES\n" : "RESULT: ALL PASS\n", fails);
     return fails != 0;
+}
+
+/* v12.2. Start each test with the measured 346-count span. Motor coordinates
+ * are raw CW-positive. The clutch only moves the shaft during release: move
+ * both simulated hard stops by that free rotation before moving the carrier. */
+static void short_rail(int flipped)
+{
+    memset((void *)regs, 0, sizeof regs);
+    sim_invert = sim_bad = sim_stuck = boot_keys = 0;
+    sim_load = -1; model_clutch = sim_kick = boot_opt = 1; boot_rst = 8; shaft_free = 0;
+    block_lo = 1e9; block_hi = -1e9;
+    rail_lo = 0; rail_hi = 346; mpos = 173.5;
+    boot();
+    s.flags = F_CAL | F_POSVALID | (flipped ? F_OPENDIR : 0);
+    s.travel = 346; s.pos = 173;
+    run(2100);
+}
+
+static int wait_phase(int phase, int ms)
+{
+    while (s.state != phase && ms-- > 0) step();
+    CHECK(s.state == phase, "missing phase %d, got %d why=%u", phase, s.state, s.why);
+    return s.state == phase;
+}
+
+static void hand_steps(int raw_sign, int n)
+{
+    while (n-- > 0) { mpos += raw_sign; run(10); }
+}
+
+static void blocked_fixture(int flipped, int opening)
+{
+    short_rail(flipped);
+    /* Mid-rail overload, then a clear path. Recovery must start away from it. */
+    dp1(opening ? 0 : 2); run(600); sim_load = 25; run(50); sim_load = -1; wait_idle(2000);
+    CHECK(s.blocked && !s.fault && s.why == WHY_OVERLOAD && !s.duty, "overload fixture");
+}
+
+static void hold_to_learn(void)
+{
+    REG(0x5010) = 0;
+    run(3000);
+    CHECK(s.blocked && !s.duty && !s.init_stage, "no early start during hold");
+    run(160);
+    CHECK(s.blocked && s.init_stage == IN_FIRST && s.state == ST_RUN, "hold starts recovery");
+}
+
+static void test_manual_recovery(void)
+{
+    printf("--- v12.2 hand movement and supervised recovery ---\n");
+    int cases = 0, max_overlap_error = 0, max_clear_error = 0, contacts = 0;
+    for (int flipped = 0; flipped <= 1; flipped++)
+    for (int open = 0; open <= 1; open++)
+    for (int mode = 0; mode < 3; mode++)
+    for (int delay = 0; delay <= 480; delay += 10) {
+        if (mode == 2 && delay > 380) continue;
+        int hand_at = delay + (mode == 2 ? 15 : 0);
+        int overlap = hand_at >= 80 && hand_at < 200;
+        short_rail(flipped);
+        dp1(open ? 0 : 2);
+        if (!wait_phase(ST_BACK, 6000)) {
+            printf("missing release after delay=%d mode=%d flipped=%d open=%d pos=%d motor=%.2f rail=%.2f..%.2f\n",
+                   delay, mode, flipped, open, s.pos, mpos, rail_lo, rail_hi);
+            return;
+        }
+        int origin = s.pos, direction = open ? -1 : 1;
+        int raw_sign = flipped ? direction : -direction;
+        int moves = s.moves;
+        run(delay);
+        if (mode == 0) s.cfg_opts &= ~O_HANDPULL;
+        /* mode 2: an explicit command is already in the queue when the hand moves. */
+        if (mode == 2) { dp1(open ? 2 : 0); run(15); }
+        long pressed = stall_ms;
+        if (mode == 0) {
+            hand_steps(raw_sign, 36); run(2300);
+            int error = abs(s.pos - origin - direction * 36);
+            int *biggest = overlap ? &max_overlap_error : &max_clear_error;
+            if (error > *biggest) *biggest = error;
+            CHECK(s.moves == moves && error <= (overlap ? 8 : 1) &&
+                  last_dp3 == percent(), "lost manual travel t=%d pos=%d old=%d", delay, s.pos, origin);
+            dp1(open ? 2 : 0);
+        } else {
+            int n = mode == 1 ? (overlap ? 20 : 12) : 22;
+            while (n-- && s.moves == moves) hand_steps(raw_sign, 1);
+        }
+        run(450);
+        CHECK(s.moves == moves + 1 && s.state == ST_RUN && moving_open() != open,
+              "manual/queued start delay=%d mode=%d moves=%u", delay, mode, s.moves);
+        if (!wait_phase(ST_BACK, 6000)) {
+            printf("missing release after delay=%d mode=%d flipped=%d open=%d pos=%d motor=%.2f rail=%.2f..%.2f\n",
+                   delay, mode, flipped, open, s.pos, mpos, rail_lo, rail_hi);
+            return;
+        }
+        contacts += (stall_ms != pressed);
+        CHECK(!s.blocked && ((s.why == WHY_LIMIT && stall_ms == pressed) ||
+              (overlap && s.why == (open ? WHY_END_CLOSE : WHY_END_OPEN))) && percent() == (open ? 0 : 100),
+              "false obstruction delay=%d mode=%d why=%u", delay, mode, s.why);
+        cases++;
+    }
+    printf("manual travel during clutch release: %d cases, both directions and polarities\n", cases);
+    printf("36-count stroke max error: outside kick=%d during kick/tail=%d, end contacts in sweep=%d\n",
+           max_clear_error, max_overlap_error, contacts);
+
+    for (int flipped = 0; flipped <= 1; flipped++)
+    for (int open = 0; open <= 1; open++)
+    for (int gap = 120; gap < 300; gap++) {
+        short_rail(flipped); dp1(open ? 0 : 2);
+        if (!wait_phase(ST_COAST, 6000)) return;
+        for (int i=0; i<600 && since_edge < gap; i++) step();
+        CHECK(s.state == ST_COAST && since_edge == gap, "coast setup");
+        int origin=s.pos, dir=open ? -1 : 1;
+        hand_steps(flipped ? dir : -dir, 12);
+        CHECK(s.moves == 2 && moving_open() != open && abs(s.pos-origin-12*dir) <= 1,
+              "early push gap=%d direction=%d pos=%d",gap,dir,s.pos);
+    }
+    printf("manual push after 120..299 ms of quiet during normal coast: 720 cases\n");
+
+    short_rail(0); dp1(0);
+    if (!wait_phase(ST_BACK,6000)) return;
+    run(81);
+    int16_t before_burst = s.pos;
+    mpos += 14; step();
+    CHECK(before_burst-s.pos >= 6 && !s.duty && s.moves==1, "batched Hall counts exceed release allowance");
+    short_rail(0); dp1(0);
+    if (!wait_phase(ST_COAST,6000)) return;
+    run(200); dp1(2); run(40); hand_steps(1,15);
+    CHECK(s.moves == 1 && !s.duty && pend == C_CLOSE, "queued move must wait while hand is moving");
+    dp1(1); run(500);
+    CHECK(!pend && s.moves == 1 && s.state == ST_IDLE, "STOP cancels pending after early stroke");
+
+    for (int gap = 120; gap <= 300; gap++) {
+        short_rail(0); hand_steps(1, 3); run(gap - 9);
+        hand_steps(1, 11);
+        CHECK(!s.moves && s.pos == 159, "joined two distinct strokes gap=%d", gap);
+        hand_steps(1, 1); run(100);
+        CHECK(s.moves == 1 && s.state == ST_RUN && !moving_open(), "retry not recognized gap=%d", gap);
+    }
+    printf("retry after 120..300 ms quiet: 181 cases\n");
+
+    for (int flipped = 0; flipped < 2; flipped++)
+    for (int opening = 0; opening < 2; opening++) {
+        blocked_fixture(flipped, opening);
+        int m = s.moves, pair_before = frames_03, stopped_at = s.block_pos;
+        for (int i = 0; i < 3; i++) { dp1(0); dp1(2); dp2(45); run(300); }
+        REG(0x5001) = 8; run(100); REG(0x5001) = 4; run(100); REG(0x5001) = 0; run(100);
+        REG(0x5010) = 0; run(800); REG(0x5010) = 2; run(200);
+        CHECK(s.blocked && !s.duty && s.moves == m, "unexpected restart on jack, remote or short key");
+        CHECK(s.block_why == WHY_OVERLOAD && s.block_pos == stopped_at && stopped_at > 0 && stopped_at < 346,
+              "lock evidence lost after more requests");
+        hold_to_learn();
+        CHECK(moving_open() != opening, "must move away first");
+        int peak = 0;
+        for (int i = 0; i < 18000 && s.init_stage; ++i) {
+            step();
+            if (s.duty > peak) peak = s.duty;
+            CHECK(s.state != ST_BACK, "no kick during recovery");
+        }
+        CHECK(peak <= 50 && !s.blocked && !s.fault && !s.init_stage && pos_known() &&
+              s.moves == m + 2 && s.travel == 346 && percent() == (opening ? 100 : 0),
+              "recovery peak=%d moves=%d pos=%d travel=%u blocked=%u", peak, s.moves-m, s.pos, s.travel, s.blocked);
+        run(500); REG(0x5010) = 2; run(800);
+        CHECK(!s.duty && s.moves == m + 2 && pair_before == frames_03 && last_dp3 == percent(),
+              "releasing recovery key moved, paired or misreported");
+        boot(); run(100);
+        CHECK(pos_known() && s.travel == 346 && percent() == (opening ? 100 : 0), "relearn persisted");
+        dp1(opening ? 2 : 0); wait_idle(8000);
+        CHECK(!s.blocked && s.why == WHY_LIMIT && percent() == (opening ? 0 : 100), "next command after recovery");
+    }
+    printf("verified both ends under continuous local hold: 4 cases, saved span and subsequent travel\n");
+
+    for (int mode = 0; mode < 10; ++mode) {
+        blocked_fixture(0, 0);
+        uint8_t slots[32]; memcpy(slots, (void *)&regs[0x10], sizeof slots);
+        hold_to_learn();
+        if (mode == 0 || mode == 1) { /* release on either leg */
+            if (mode == 1) { for (int i=0; i<9000 && s.init_stage != IN_SECOND; i++) step();
+                CHECK(s.init_stage == IN_SECOND, "second leg"); run(300); }
+            REG(0x5010) = 2; step();
+        } else if (mode == 2) { dp1(1); run(14); }
+        else if (mode == 3) { dp1(2); run(14); }
+        else if (mode == 4) { REG(0x5001) = 8; run(51); }
+        else if (mode == 5) { sim_load = 90; step(); sim_load = -1; }
+        else if (mode == 6) { sim_bad = 1; run(150); sim_bad = 0; }
+        else if (mode == 7) { /* real obstacle during the second leg */
+            block_lo = 253; block_hi = 257; wait_init();
+        } else if (mode == 8) { /* no more edges and no load evidence */
+            block_lo = 50; block_hi = 55; sim_load = 0; wait_init(); sim_load = -1;
+        } else { rail_hi -= 18; wait_init(); }  /* plausible-looking but shorter span */
+        CHECK(!s.duty && !(TIM2_CCER1 & 1), "failed to cut gate mode=%d", mode);
+        run(1200); REG(0x5010) = 2; REG(0x5001) = 0; run(300);
+        int m = s.moves;
+        dp1(2); dp1(0); run(1000);
+        CHECK(!s.init_stage && !s.duty && !pend && s.state == ST_IDLE && s.blocked &&
+              s.moves == m && !pos_known() && s.travel == 346 && !memcmp(slots,(void *)&regs[0x10],sizeof slots),
+              "recovery failure mode=%d stage=%u moves=%u block=%u pos=%u travel=%u",
+              mode, s.init_stage, s.moves, s.blocked, percent(), s.travel);
+    }
+    printf("abort and reject: release, stop, remote, jack, overload, Hall, obstruction and span checks (10 cases)\n");
+
+    for (int opening=0; opening<2; opening++)
+    for (int stage=IN_FIRST; stage<=IN_SECOND; stage++)
+    for (int reset=0; reset<3; reset++) {
+        blocked_fixture(0,opening); hold_to_learn();
+        for (int i=0; i<9000 && s.init_stage != stage; i++) step();
+        run(600);
+        CHECK(s.init_stage==stage && s.duty, "interruption fixture stage=%d",stage);
+        boot_rst = reset == 0 ? 1 : reset == 1 ? 2 : 8;
+        boot(); run(4000);
+        s.cmd=C_CLEAR; run(2); dp1(0); dp1(2); run(200);
+        CHECK(s.blocked && !pos_known() && !s.moves && !s.duty && s.travel == 346,
+              "unexpected restart after interrupted recovery, reset=%d stage=%d",reset,stage);
+        hold_to_learn();
+        CHECK(moving_open() != opening,"restore original direction after interruption");
+        wait_init();
+        CHECK(!s.blocked && pos_known() && s.travel==346 && !EE[EE_INIT_TRY], "resume only after fresh hold");
+    }
+    printf("interrupted recovery on power, watchdog, SWIM reset: 12 cases, explicit restart only\n");
+
+    blocked_fixture(0,0);
+    REG(0x5001) = 12; run(100); REG(0x5010) = 0; run(4000);
+    CHECK(s.blocked && !s.duty && !s.init_stage && s.moves==1,"maintained STOP must prevent recovery");
+    REG(0x5010) = 2; REG(0x5001) = 0; run(500);
+    hand_steps(1,12); run(300);
+    CHECK(s.blocked && s.moves==1,"push towards obstruction must not restart");
+    hand_steps(-1,12); run(100);
+    CHECK(!s.blocked && s.moves==2 && moving_open(),"manual retreat from obstacle");
+
+    for (int flipped=0; flipped<2; flipped++)
+    for (int opening=0; opening<2; opening++) {
+        short_rail(flipped);
+        s.pos += opening ? -36 : 36; /* simulate 36 unobserved counts */
+        dp1(opening ? 0 : 2); wait_idle(6000);
+        CHECK(s.blocked && s.block_why==WHY_OVERLOAD && abs(s.block_pos-(opening ? 310 : 36))<=1,
+              "stale position did not reproduce obstruction");
+        hold_to_learn(); wait_init();
+        CHECK(!s.blocked && !s.duty && s.moves==3 && pos_known() && s.travel==346 &&
+              percent()==(opening ? 100 : 0), "failed to recover 36-count drift");
+    }
+    printf("injected 36-count drift, overload at physical end, supervised re-zero: 4 cases\n");
+
+    for (int delta=10; delta<=11; delta++) {
+        blocked_fixture(0,0); rail_hi -= delta;
+        hold_to_learn(); wait_init();
+        CHECK(delta==10 ? (!s.blocked && s.travel==336) : (s.blocked && s.travel==346),
+              "span tolerance boundary delta=%d travel=%d",delta,s.travel);
+    }
+    blocked_fixture(0,0);
+    hold_to_learn(); s.ee_err=1; wait_init();
+    CHECK(s.blocked && !s.duty && !pos_known() && EE[EE_INIT_TRY], "save error must keep interlock");
+
+    /* v12.1 slot image with CRC-8 (initial 0xff, polynomial 0x07). */
+    static const uint8_t prior[] = {0xb7,0x52,0x07,0x03,0x01,0x5a,0x00,0xad,0x0f,0xff,0xfc,0x35};
+    memset((void *)regs,0,sizeof regs);
+    memcpy((void *)&regs[SLOT_A],prior,sizeof prior);
+    boot();
+    CHECK(pos_known() && s.travel==346 && s.pos==173 && s.ee_gen==7, "prior slot not readable");
+    s.travel=28000;
+    CHECK(zone_counts(10)==2800 && zone_counts(3)==840 && pct_counts(99)==27720, "long-rail arithmetic");
+    uint8_t malformed[] = {2,2,0,4,0,1,0,1,105,2,0,4,1,0,0,9};
+    module_send(4,malformed,sizeof malformed); run(120);
+    CHECK(s.speed==255 && !s.moves,"ignore oversized DP values");
+    dp105(140); run(100); CHECK(s.speed==140,"valid speed after malformed DP");
+    printf("span boundary, EEPROM compatibility and error lock, long rail and numeric DP checks passed\n");
 }

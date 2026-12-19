@@ -1,0 +1,24 @@
+== v12 ==
+handpull=0 initial=341 hand=-36 after_900ms=341 starts=0
+close pos=36 blocked=1 why=12 peak=22
+follow-up OPEN and CLOSE blocked=1 new_starts=0
+handpull=1 initial=341 hand=-36 after_900ms=341 starts=0
+close pos=36 blocked=1 why=12 peak=22
+follow-up OPEN and CLOSE blocked=1 new_starts=0
+3 counts, short pause, 15 counts auto_start=0
+== v12.1 ==
+handpull=0 initial=341 hand=-36 after_900ms=341 starts=0
+close pos=36 blocked=1 why=12 peak=22
+follow-up OPEN and CLOSE blocked=1 new_starts=0
+handpull=1 initial=341 hand=-36 after_900ms=341 starts=0
+close pos=36 blocked=1 why=12 peak=22
+follow-up OPEN and CLOSE blocked=1 new_starts=0
+3 counts, short pause, 15 counts auto_start=0
+== v12.2 ==
+handpull=0 initial=341 hand=-36 after_900ms=305 starts=0
+close pos=3 blocked=0 why=9 peak=3
+follow-up OPEN and CLOSE blocked=0 new_starts=1
+handpull=1 initial=341 hand=-36 after_900ms=151 starts=1
+close pos=3 blocked=0 why=9 peak=3
+follow-up OPEN and CLOSE blocked=0 new_starts=1
+3 counts, short pause, 15 counts auto_start=1
