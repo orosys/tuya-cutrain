@@ -1,4 +1,4 @@
-/* DS82 curtain firmware v12.3.1
+/* DS82 curtain firmware v12.3.2
  * STM8S003F3 @16 MHz HSI, OPT2=0x01 (PC5 = TIM2_CH1)
  *
  *   PC5  MOSFET gate      PC3  direction relay (HIGH = on)
@@ -364,6 +364,9 @@ static uint8_t speed_cap(void) { return (uint8_t)(30u + ((uint16_t)s.speed * 70u
 /* ---------------- position ---------------- */
 static uint16_t edges_seen;     /* q_edges at last ms */
 static uint16_t since_edge;
+static uint16_t state_t;
+static int16_t hand_net, late_net;
+static uint8_t late_window;  /* stays open even after a zero-net rebound */
 static int16_t last_d;          /* open-positive delta of the last ms */
 static int16_t idle_saved_pos;
 static uint8_t pend;              /* 0 none, else C_OPEN/C_CLOSE/C_GOTO */
@@ -380,8 +383,20 @@ static void take_delta(void)
     uint16_t quiet = since_edge;
     DI(); d = q_delta; q_delta = 0; e = q_edges; EI();
     if (!(s.flags & F_OPENDIR)) d = -d;
-    if (d && s.state == ST_COAST && since_edge >= HAND_RELEASE_MS && !pend && !s.init_stage && arrived())
-        s.state = ST_IDLE;  /* fresh stroke, not part of the measured coast */
+    /* One late edge (or a rock back across the same Hall boundary)
+     * postpones release. Two net counts hand control to the user. Count
+     * both toward hand-pull only when they belong to the same stroke. */
+    if (quiet >= HAND_RELEASE_MS) late_window = 1;
+    if (d && late_window && (s.state == ST_COAST ||
+        (s.state == ST_BACK && state_t < RELAY_SETTLE_MS)) &&
+        !pend && !s.init_stage && arrived()) {
+        int16_t net = late_net + d;
+        if (net > 1 || net < -1) {
+            if (quiet < HAND_RELEASE_MS) hand_net = late_net;
+            s.state = ST_IDLE;
+        }
+        late_net = net;
+    }
     if (e != edges_seen) { s.edges += (uint16_t)(e - edges_seen); edges_seen = e; since_edge = 0; }
     else if (since_edge < 0xFFFF) since_edge++;
     /* The release motor can turn inside the clutch play. Only its own
@@ -468,7 +483,7 @@ static void report_position(void) { report(0x06, next_seq(), R_STATE | R_POS); }
 static void report_all(void) { report(0x06, next_seq(), R_STATE | R_POS | R_DIR | R_SPEED | R_BACK); }
 
 /* ---------------- motion ---------------- */
-static uint16_t run_t, state_t;
+static uint16_t run_t;
 static int16_t limit;             /* seat overrun bound / raw open ref */
 static int16_t start_pos;
 static uint16_t bad_start;
@@ -484,6 +499,7 @@ static uint8_t stop_duty;         /* PWM at the moment of the last stop */
 
 static void begin_stop(uint8_t why)
 {
+    late_window = 0; late_net = 0;
     stop_duty = s.duty;
     gate_off();
     s.why = why;
@@ -656,10 +672,9 @@ static void request(uint8_t kind, uint8_t pct)
         start_move(kind, pct);
         return;
     case ST_COAST:
-        /* Repeated end / position commands used to suppress clutch release. */
+    case ST_BACK:
+        /* Same-target repeats must not suppress a deferred release. */
         if (arrived() && !(s.flags & F_SEEK) && pct == goal_pct) { pend = 0; return; }
-        /* fall through */
-    case ST_BACK:                            /* keep the PWM cutoff and coast timer in charge */
         pend = kind; pend_pct = pct;
         return;
     default:
@@ -817,13 +832,17 @@ static void motion_ms(void)
             s.fault = s.why = WHY_OVERCURRENT;
             pend = 0;
         }
-        /* A fresh manual movement cancels a not-yet-fired kick. Pending
-         * commands still wait for quiet, using the updated position. */
+        /* Before the pulse, allow at most one out-and-back pair.
+         * Require a fresh quiet interval, then the full relay delay.
+         * Never re-arm a cancelled or already started pulse. */
+        if (state_t <= RELAY_SETTLE_MS && since_edge < COAST_QUIET_MS) {
+            if (s.edges <= 2 && !pend && !s.init_stage) { state_t = 0; break; }
+            state_t = RELAY_SETTLE_MS + 1u;
+        }
         if (last_d) {
             if (s.duty) { gate_off(); break; } /* filter the inertial tail before hand assist */
-            if (state_t <= RELAY_SETTLE_MS) state_t = RELAY_SETTLE_MS + 1u;
             if (!pend && !s.init_stage && s.why != WHY_USER) s.state = ST_IDLE;
-        } else if (state_t == RELAY_SETTLE_MS) gate_start(100u);
+        } else if (state_t == RELAY_SETTLE_MS) { s.edges = 0; gate_start(100u); }
         else if (s.duty && (s.edges >= s.cfg_back_ms || state_t >= RELAY_SETTLE_MS + (s.cfg_back_ms << 3))) gate_off();
         else if (!s.duty && state_t > RELAY_SETTLE_MS && !back_tail && since_edge >= COAST_QUIET_MS) s.state = ST_IDLE;
         break;
@@ -927,17 +946,17 @@ static void keys_ms(void)
 static void led_ms(void)
 {
     uint8_t on;
-    led_t++;
-    if (s.fault || s.blocked) on = (led_t & (s.init_stage ? 512u : 128u)) != 0;
+    uint8_t slow = (uint8_t)(++led_t >> 8);
+    if (s.fault || s.blocked) on = s.init_stage ? slow & 2u : led_t & 128u;
     else if (hold_key && hold_ms >= HOLD_SLOW_MS) {
         uint16_t ph = led_t % 1200u;
-        uint16_t end = hold_ms >= HOLD_PAIR_MS ? 900u : hold_ms >= HOLD_FLIP_MS ? 600u : 300u;
-        on = ph < end && (ph % 300u) < 150u;
+        uint8_t pulses = hold_ms >= HOLD_PAIR_MS ? 3 : hold_ms >= HOLD_FLIP_MS ? 2 : 1;
+        on = ph / 300u < pulses && ph % 300u < 150u;
     } else if (s.keys & 4u) on = 1;
-    else if (led_flash) { led_flash--; on = led_ok || (led_flash & 128u); }
-    else if (s.init_stage) on = (led_t & 512u) != 0;
-    else if (pair_t) { pair_t--; if (s.net == 1) pair_t = 0; on = (led_t & 256u) != 0; }
-    else on = s.state != ST_IDLE;
+    else if (led_flash) { led_flash--; on = led_ok | (led_flash & 128u); }
+    else if (s.init_stage) on = slow & 2u;
+    else if (pair_t) { pair_t--; if (s.net == 1) pair_t = 0; on = slow & 1u; }
+    else on = s.state;
     if (on) PA_ODR |= LED_BIT; else PA_ODR &= (uint8_t)~LED_BIT;
 }
 
@@ -947,7 +966,6 @@ static void led_ms(void)
  * does NOT drive, so that direction feels braked. Hand assist switches the
  * relay to the state that drives the moved direction (CW: relay on), which
  * leaves the diode reverse biased. Relay returns to idle after 1.5 s quiet. */
-static int16_t hand_net;
 #define ASSIST_QUIET_MS 1500u
 static void hand_ms(void)
 {
@@ -1048,7 +1066,7 @@ static void init_ms(void)
 
 static void start_init(void)
 {
-    init_pct = pos_known() ? percent() : 255;
+    init_pct = percent();  /* already returns 255 if unknown */
     home_open = init_pct != 255 && init_pct > 50;
     s.flags &= (uint8_t)~F_POSVALID;
     s.init_stage = IN_WAIT; init_t = 0;

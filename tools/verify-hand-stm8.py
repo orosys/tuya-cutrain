@@ -144,3 +144,29 @@ st, gate = emulate(drive + tick(), response=log)
 assert gate and st[18] == 50 and st[11] == 64, st.hex()
 assert 0 < log["cycles"][-1] < 16000
 print("PASS STM8 265/531 rounds to 50%, ramp at 147 ms = 64%, test tick below 16000 cycles")
+
+# 538-count CW-open rail. Seed the pre-release state just before the
+# original pulse, then inject one edge and a return across the boundary.
+# EEPROM 0x3c is 12 counts / 96 ms. No time skips while output is active.
+for opening in (0, 1):
+    pos = 533 if opening else 5
+    direction = -1 if opening else 1
+
+    def edge(delta, count):
+        return [word("q_delta", delta), word("q_edges", count)] + tick()
+
+    settle = [write(0x288, 4, 9, 7 | opening*8, 0, pos>>8, pos&255,
+                    pos>>8, pos&255, 2, 26), write(0x2cd, 0),
+              word("state_t", 79), word("since_edge", 379), write(0x5404, 0, 0)]
+    one = settle + edge(direction, 1)
+    rebound = one + edge(-direction, 2)
+    for elapsed in (378, 379, 379+95, 379+96):
+        st, gate = emulate(rebound + tick()*elapsed, back=0x3c)
+        assert gate == (379 <= elapsed < 475) and st[11] == 100*gate, (elapsed, st.hex())
+        assert st[12:14] == pos.to_bytes(2, "big") and st[78] == 12
+        if gate:
+            assert st[26:28] == bytes(2)
+    for cancel in (edge(direction, 2), inject(bytes([1, 4, 0, 1, 1]))):
+        st, gate = emulate(one + cancel + tick()*400, back=0x3c)
+        assert not gate and not st[8] and not st[11], st.hex()
+print("PASS STM8 538 counts both ends: rebound waits for quiet, 96 ms pulse, two counts or STOP cancels")

@@ -161,6 +161,7 @@ static void boot(void)
 
 static void test_manual_recovery(void);
 static void test_release_config(void);
+static void test_late_hall(void);
 
 int main(void)
 {
@@ -729,6 +730,7 @@ int main(void)
     printf("bad hall=%u tx_drop=%u rx_err=%u frames06=%d\n", s.bad, s.tx_drop, s.rx_err, frames_06);
     test_manual_recovery();
     test_release_config();
+    test_late_hall();
     printf(fails ? "RESULT: %d FAILURES\n" : "RESULT: ALL PASS\n", fails);
     return fails != 0;
 }
@@ -1120,4 +1122,72 @@ static void test_release_config(void)
               scale(n,factor,d,0)==(uint16_t)(n*factor/d),"scale n=%lu",(unsigned long)n);
     }
     printf("fixed-point arithmetic: 196608 comparisons with 32-bit reference passed\n");
+}
+
+/* A late Hall transition could cancel an entire release without a hand
+ * stroke. Exercise the actual external interrupt path and TIM2 output. */
+static void test_late_hall(void)
+{
+    int cases = 0;
+    printf("--- v12.3.2 late Hall edges ---\n");
+    for (int flip=0; flip<=1; ++flip)
+    for (int open=0; open<=1; ++open)
+    for (int phase=0; phase<2; ++phase)
+    for (int when=0; when<3; ++when)
+    for (int mode=0; mode<8; ++mode) {
+        mock_rail(538,flip);
+        set_release(96,96);
+        dp1(open ? 0 : 2);
+        if (!wait_phase(phase ? ST_BACK : ST_COAST,7000)) return;
+        if (phase) run(when==0 ? 0 : when==1 ? 60 : 79);
+        else {
+            int gap=when==0 ? 120 : when==1 ? 150 : 299;
+            for (int i=0;i<600 && since_edge<gap;i++) step();
+            CHECK(s.state==ST_COAST && since_edge==gap,"late Hall coast setup");
+        }
+        int origin=s.pos, sign=open ? -1 : 1, raw=flip ? sign : -sign;
+        int pulses=0, active=0, prev=0;
+        hand_steps(raw,1);
+        CHECK(!(TIM2_CCER1 & 1) && s.pos==origin+sign,"first count missing");
+        switch (mode) {
+        case 0: break;                            /* one isolated edge */
+        case 1: hand_steps(-raw,1); break;       /* zero-net rebound */
+        case 2: hand_steps(raw,1); break;        /* deliberate displacement */
+        case 3: dp1(1); break;                   /* STOP while waiting */
+        case 4: dp1(open ? 0 : 2); break;        /* repeated target */
+        case 5: hand_steps(-raw,1); hand_steps(raw,12); break;
+        case 6: dp1(open ? 2 : 0); break;        /* opposite target */
+        case 7: hand_steps(-raw,1); dp2(open ? 100 : 0); break;
+        }
+        if (mode==5 || mode==6) {
+            for(int t=0;t<600 && s.state!=ST_RUN;t++) {
+                CHECK(!(TIM2_CCER1 & 1),"release before requested move");
+                step();
+            }
+            CHECK(s.moves==2 && s.state==ST_RUN && moving_open()!=open,
+                  "hand stroke/queue lost phase=%d mode=%d",phase,mode);
+        } else {
+            for(int t=0;t<1250;t++) {
+                step();
+                int gate=TIM2_CCER1 & 1;
+                if(gate) {
+                    if (!prev) {
+                        ++pulses;
+                        CHECK(since_edge>=COAST_QUIET_MS && !s.edges,"early kick or stale edge budget");
+                    }
+                    CHECK(s.state==ST_BACK && s.duty==100 && REL_NOW!=relay_for(open),"wrong release");
+                    active++;
+                }
+                prev=gate;
+            }
+            int kick=mode!=2 && mode!=3;
+            int delta=mode==1 || mode==7 ? 0 : mode==2 ? 2*sign : sign;
+            CHECK(pulses==kick && active==kick*96 && s.pos==origin+delta &&
+                  s.moves==1 && !s.fault && !s.blocked && !pend && !s.duty && s.state==ST_IDLE,
+                  "late Hall phase=%d when=%d mode=%d pulses=%d duration=%d delta=%d",
+                  phase,when,mode,pulses,active,s.pos-origin);
+        }
+        cases++;
+    }
+    printf("538 counts, 96 ms: single edge, rebound, manual displacement, STOP, repeat, hand-pull and queue: %d cases\n",cases);
 }

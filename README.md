@@ -10,7 +10,13 @@ Zigbee 모듈(TYZS3)은 그대로 두고, 모듈과는 **투야 MCU 시리얼 �
 |:---:|:---:|
 | <img src="docs/images/ds82-label.png" alt="DS82 모터 레일 결합부와 라벨" width="260"> | <img src="docs/images/board-top.png" alt="STM8과 TYZS3가 장착된 제어 기판" width="560"> |
 
-## v12.3.1 시험판에서 바뀐 점
+## v12.3.2 시험판에서 바뀐 점
+
+문이 멈춘 뒤 홀 센서가 한 칸만 움직여도 클러치를 풀지 않고 끝나는 경우를 재현했습니다. 정상 도착 후 역회전 직전에 한 칸 움직이거나 한 칸 갔다 돌아오면 축이 다시 멈출 때까지 기다립니다. 순이동이 두 칸에 이르면 손으로 미는 동작으로 보고 역회전을 취소합니다.
+
+기존 Zigbee 설정과 과전류 기준은 유지합니다. [가상 레일과 STM8 시뮬레이터 시험](docs/testing.md)을 통과했고 실제 레일에서는 아직 확인하지 않았습니다.
+
+### v12.3.1에서 바뀐 점
 
 문이 멈춘 뒤 손으로 밀 때 뻑뻑한 증상을 줄이려고 볼 클러치를 푸는 역회전을 늘렸습니다. 기본 상한은 **200 ms**입니다. 홀 센서가 25카운트를 먼저 세면 그때 멈춥니다. 열기나 닫기 명령이 도착 직후에 반복돼도 클러치를 풀고, 정지 명령이 오면 바로 취소합니다.
 
@@ -68,7 +74,7 @@ Zigbee 모듈(TYZS3)은 그대로 두고, 모듈과는 **투야 MCU 시리얼 �
 
 ```
 firmware/
-  curtain.c      메인 펌웨어 (v12.3.1 시험판)
+  curtain.c      메인 펌웨어 (v12.3.2 시험판)
   status.h       펌웨어 ↔ SWIM 도구 공유 상태 블록 (RAM 0x0280)
   motor_test.c   첫 벤치 시험용 (좌우 100% 회전)
   ctl2.c ctl.c   ST-LINK SWIM 실시간 제어/관찰 도구 (CPU 정지·리셋 없음)
@@ -91,7 +97,7 @@ cc -std=c99 -O1 firmware/test_host.c -lm -o test_host
 ./test_host
 ```
 
-마지막 줄에 `RESULT: ALL PASS`가 표시되는지 확인합니다. [실행 결과](logs/host-sim-v12.3.1.log)와 비교할 수 있습니다.
+마지막 줄에 `RESULT: ALL PASS`가 표시되는지 확인합니다. [실행 결과](logs/host-sim-v12.3.2.log)와 비교할 수 있습니다.
 
 STM8용 이미지는 SDCC 4.6.0과 libusb를 설치하고 `./firmware/build.sh curtain`으로 만듭니다. 공개본에는 소스와 시험 기록을 담았습니다. 자세한 내용은 [빌드 문서](docs/operation.md)를 참조하세요.
 
